@@ -142,6 +142,7 @@ impl SupervisorState {
                 self.stop_worker(&id).await;
             }
             self.spawn_enabled_workers().await;
+            self.broadcast_snapshot().await;
         } else if lufs_changed {
             let specs: Vec<(String, f32, f32)> = self
                 .channels

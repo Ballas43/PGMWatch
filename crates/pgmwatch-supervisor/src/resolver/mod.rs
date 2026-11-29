@@ -105,8 +105,12 @@ impl UrlResolver {
     }
 
     pub async fn update_config(&self, cfg: ExtractionConfig) {
-        *self.cfg.write().await = cfg;
-        self.cache.lock().await.clear();
+        let mut guard = self.cfg.write().await;
+        if *guard != cfg {
+            *guard = cfg;
+            drop(guard);
+            self.cache.lock().await.clear();
+        }
     }
 
     pub async fn set_bind_ip(&self, ip: &str) {

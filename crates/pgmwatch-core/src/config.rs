@@ -45,7 +45,7 @@ pub struct GovernorConfig {
     pub worker_memory_limit_mb: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractionConfig {
     pub auth_mode: String,
     pub max_concurrent_extractors: usize,
