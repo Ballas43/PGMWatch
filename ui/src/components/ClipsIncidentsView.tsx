@@ -26,6 +26,8 @@ export function ClipsIncidentsView({ snapshot, onAck, onRefresh }: ClipsIncident
   const [clipStats, setClipStats] = useState<ClipStorageStats | null>(null);
   const [confirmClearClips, setConfirmClearClips] = useState(false);
   const [clearingClips, setClearingClips] = useState(false);
+  const [confirmClearGlobalClips, setConfirmClearGlobalClips] = useState(false);
+  const [clearingGlobalClips, setClearingGlobalClips] = useState(false);
   const [confirmClearLog, setConfirmClearLog] = useState(false);
   const [clearingLog, setClearingLog] = useState(false);
   const [confirmFlushAll, setConfirmFlushAll] = useState(false);
@@ -83,13 +85,46 @@ export function ClipsIncidentsView({ snapshot, onAck, onRefresh }: ClipsIncident
       if (data.stats) setClipStats(data.stats);
       else await loadClipStats();
       showNotice(
-        `Cleared ${data.deleted_files ?? 0} MP4 clip${data.deleted_files === 1 ? "" : "s"} (${formatClipBytes(data.freed_bytes ?? 0)} freed)`
+        `Cleared ${data.deleted_files ?? 0} MP4 clip${data.deleted_files === 1 ? "" : "s"} for this show (${formatClipBytes(data.freed_bytes ?? 0)} freed)`
       );
       onRefresh?.();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Network error clearing clips");
     } finally {
       setClearingClips(false);
+    }
+  };
+
+  const handleClearGlobalClips = async () => {
+    if (!confirmClearGlobalClips) {
+      setConfirmClearGlobalClips(true);
+      window.setTimeout(() => setConfirmClearGlobalClips(false), 4000);
+      return;
+    }
+    setClearingGlobalClips(true);
+    try {
+      const res = await fetch("/api/clips/clear-global", { method: "POST" });
+      if (!res.ok) {
+        setActionError(`Failed to clear all clips globally (HTTP ${res.status})`);
+        return;
+      }
+      const data = (await res.json()) as {
+        deleted_files?: number;
+        freed_bytes?: number;
+        stats?: ClipStorageStats;
+      };
+      setConfirmClearGlobalClips(false);
+      setSelectedClip(null);
+      if (data.stats) setClipStats(data.stats);
+      else await loadClipStats();
+      showNotice(
+        `Globally cleared ${data.deleted_files ?? 0} MP4 clip${data.deleted_files === 1 ? "" : "s"} across all shows (${formatClipBytes(data.freed_bytes ?? 0)} freed)`
+      );
+      onRefresh?.();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Network error clearing all clips");
+    } finally {
+      setClearingGlobalClips(false);
     }
   };
 
@@ -184,7 +219,6 @@ export function ClipsIncidentsView({ snapshot, onAck, onRefresh }: ClipsIncident
   };
 
   const storedFilesCount = clipStats?.clip_count ?? incidentClipCount;
-  const hasAnyClips = storedFilesCount > 0 || incidentClipCount > 0;
   const incidents = allIncidents.filter((inc) => {
     if (filter === "open") return !inc.acknowledged || inc.resolved_at === null;
     if (filter === "with_clip") return Boolean(inc.clip_filename);
@@ -221,12 +255,31 @@ export function ClipsIncidentsView({ snapshot, onAck, onRefresh }: ClipsIncident
                 {formatClipBytes(clipStats?.total_bytes ?? 0)} / {(clipStats?.quota_gb ?? 10).toFixed(1)} GB max
               </span>
             </InfoTip>
+            <span className="mx-0.5 h-3.5 w-px bg-[var(--border-hairline)]" aria-hidden="true" />
+            <button
+              type="button"
+              disabled={clearingGlobalClips || storedFilesCount === 0}
+              onClick={() => void handleClearGlobalClips()}
+              title="Delete all MP4 clips on disk across every show"
+              className={`rounded px-1.5 py-0.5 font-sans text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                confirmClearGlobalClips
+                  ? "bg-[var(--negative-soft)] text-[var(--negative-text)]"
+                  : "text-[var(--text-muted)] hover:bg-[var(--bg-raised)] hover:text-[var(--negative-text)]"
+              }`}
+            >
+              {clearingGlobalClips
+                ? "Clearing..."
+                : confirmClearGlobalClips
+                ? `Confirm All Shows (${storedFilesCount})`
+                : "Global Clear"}
+            </button>
           </div>
 
           <button
             type="button"
-            disabled={clearingClips || !hasAnyClips}
+            disabled={clearingClips || incidentClipCount === 0}
             onClick={() => void handleClearClips()}
+            title="Delete MP4 clips belonging to the currently active show only"
             className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
               confirmClearClips
                 ? "border-[var(--negative)] bg-[var(--negative-soft)] text-[var(--negative-text)]"
@@ -238,8 +291,8 @@ export function ClipsIncidentsView({ snapshot, onAck, onRefresh }: ClipsIncident
               {clearingClips
                 ? "Clearing..."
                 : confirmClearClips
-                ? `Confirm Delete (${storedFilesCount})`
-                : "Clear Clips"}
+                ? `Confirm Delete (${incidentClipCount})`
+                : "Clear Show Clips"}
             </span>
           </button>
 

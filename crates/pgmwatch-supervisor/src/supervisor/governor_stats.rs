@@ -571,6 +571,7 @@ impl SupervisorState {
     }
 
     async fn run_stats_tick(&self, client: &reqwest::Client, tick: u64, force_refresh: bool) {
+        let tick_show_id = self.show.read().await.show_id.clone();
         let configs: Vec<ChannelConfig> = self
             .channels
             .read()
@@ -640,6 +641,9 @@ impl SupervisorState {
                         gifts_count: TriStateMetric::na(),
                         extras,
                     };
+                    if self.show.read().await.show_id != tick_show_id {
+                        return;
+                    }
                     self.mode_b_cache
                         .write()
                         .await
@@ -731,6 +735,9 @@ impl SupervisorState {
             .collect()
             .await;
 
+        if self.show.read().await.show_id != tick_show_id {
+            return;
+        }
         let mut new_samples = Vec::with_capacity(updates.len());
         {
             let mut map = self.channels.write().await;
@@ -745,7 +752,6 @@ impl SupervisorState {
                 }
             }
         }
-        let show_id = self.show.read().await.show_id.clone();
         for (ch, update) in updates {
             let sample = GridSample {
                 bucket_utc: bucket,
@@ -766,7 +772,7 @@ impl SupervisorState {
             new_samples.push(sample.clone());
             self.db
                 .enqueue(DbCommand::UpsertGridSample {
-                    show_id: show_id.clone(),
+                    show_id: tick_show_id.clone(),
                     sample,
                 })
                 .await;

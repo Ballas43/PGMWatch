@@ -414,8 +414,19 @@ pub(crate) async fn post_delete_show(
             .into_response();
     }
     match st.db.delete_show_now(&id).await {
-        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(false) => (
+        Ok((true, orphan_clips)) => {
+            if !orphan_clips.is_empty() {
+                let dir = st.clips_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    for name in orphan_clips {
+                        crate::clip_store::delete_named_mp4_in_dir(&dir, &name);
+                    }
+                })
+                .await;
+            }
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok((false, _)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Show preset not found" })),
         )

@@ -1,6 +1,5 @@
 use crate::supervisor::SupervisorState;
 use serde::Serialize;
-use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
@@ -40,8 +39,47 @@ impl SupervisorState {
         }
     }
 
-    /// Delete every MP4 clip in storage and clear references from active/stored incidents.
+    /// Delete MP4 clips belonging to the currently active show only, leaving other shows intact.
     pub async fn clear_all_clips(&self) -> ClipClearResult {
+        let show_id = self.show.read().await.show_id.clone();
+        {
+            let mut list = self.incidents.write().await;
+            for inc in list.iter_mut() {
+                inc.clip_filename = None;
+            }
+        }
+        let filenames = match self.db.clear_clips_now(&show_id).await {
+            Ok(files) => files,
+            Err(err) => {
+                tracing::error!("Failed clearing incident clip filenames for show {show_id}: {err}");
+                Vec::new()
+            }
+        };
+        let dir = self.clips_dir.clone();
+        let (deleted_files, freed_bytes) = tokio::task::spawn_blocking(move || {
+            let mut del = 0usize;
+            let mut freed = 0u64;
+            for name in filenames {
+                let (d, b) = delete_named_mp4_in_dir(&dir, &name);
+                del += d;
+                freed += b;
+            }
+            (del, freed)
+        })
+        .await
+        .unwrap_or((0, 0));
+
+        let stats = self.clip_storage_stats().await;
+        self.broadcast_snapshot().await;
+        ClipClearResult {
+            deleted_files,
+            freed_bytes,
+            stats,
+        }
+    }
+
+    /// Delete every MP4 clip on disk across all shows and clear all incident clip links.
+    pub async fn clear_all_clips_global(&self) -> ClipClearResult {
         let dir = self.clips_dir.clone();
         let (deleted_files, freed_bytes) =
             tokio::task::spawn_blocking(move || delete_all_mp4_in_dir(&dir))
@@ -54,8 +92,8 @@ impl SupervisorState {
                 inc.clip_filename = None;
             }
         }
-        if let Err(err) = self.db.clear_clips_now().await {
-            tracing::error!("Failed clearing incident clip filenames: {err}");
+        if let Err(err) = self.db.clear_all_clips_global_now().await {
+            tracing::error!("Failed clearing global incident clip filenames: {err}");
         }
         let stats = self.clip_storage_stats().await;
         self.broadcast_snapshot().await;
@@ -95,27 +133,25 @@ impl SupervisorState {
         }
     }
 
-    /// Remove resolved incidents and delete their orphaned MP4 replay clips.
+    /// Remove resolved incidents for the currently active show only and delete only their
+    /// DB-verified exclusively-owned MP4 replay clips.
     pub async fn clear_resolved_incidents(&self) -> IncidentClearResult {
-        let (removed_incidents, orphan_clips) = {
+        let show_id = self.show.read().await.show_id.clone();
+        let removed_in_memory = {
             let mut list = self.incidents.write().await;
             let orig_len = list.len();
-            let mut removed_files = Vec::new();
-            let mut kept_files = HashSet::new();
-            for inc in list.iter() {
-                if inc.resolved_at.is_none() {
-                    if let Some(f) = &inc.clip_filename {
-                        kept_files.insert(f.clone());
-                    }
-                } else if let Some(f) = &inc.clip_filename {
-                    removed_files.push(f.clone());
-                }
-            }
             list.retain(|inc| inc.resolved_at.is_none());
-            let removed_count = orig_len.saturating_sub(list.len());
-            removed_files.retain(|f| !kept_files.contains(f));
-            (removed_count, removed_files)
+            orig_len.saturating_sub(list.len())
         };
+
+        let (removed_db, orphan_clips) = match self.db.clear_resolved_incidents_now(&show_id).await {
+            Ok((rows, files)) => (rows as usize, files),
+            Err(err) => {
+                tracing::error!("Failed clearing resolved incidents for show {show_id}: {err}");
+                (0, Vec::new())
+            }
+        };
+        let removed_incidents = removed_db.max(removed_in_memory);
 
         let dir = self.clips_dir.clone();
         let (deleted_files, freed_bytes) = tokio::task::spawn_blocking(move || {
@@ -131,10 +167,6 @@ impl SupervisorState {
         .await
         .unwrap_or((0, 0));
 
-        let show_id = self.show.read().await.show_id.clone();
-        if let Err(err) = self.db.clear_resolved_incidents_now(&show_id).await {
-            tracing::error!("Failed clearing resolved incidents for show {show_id}: {err}");
-        }
         let stats = self.clip_storage_stats().await;
         self.broadcast_snapshot().await;
         IncidentClearResult {
@@ -145,8 +177,9 @@ impl SupervisorState {
         }
     }
 
-    /// Flush all incidents from memory and SQLite, and delete every MP4 replay clip.
+    /// Flush all incidents for the currently active show only, and delete only its MP4 replay clips.
     pub async fn clear_all_incidents(&self) -> IncidentClearResult {
+        let show_id = self.show.read().await.show_id.clone();
         {
             let mut ch_map = self.channels.write().await;
             for m in ch_map.values_mut() {
@@ -160,15 +193,27 @@ impl SupervisorState {
             count
         };
 
+        let filenames = match self.db.clear_all_incidents_now(&show_id).await {
+            Ok(files) => files,
+            Err(err) => {
+                tracing::error!("Failed flushing all incidents for show {show_id}: {err}");
+                Vec::new()
+            }
+        };
         let dir = self.clips_dir.clone();
-        let (deleted_files, freed_bytes) =
-            tokio::task::spawn_blocking(move || delete_all_mp4_in_dir(&dir))
-                .await
-                .unwrap_or((0, 0));
+        let (deleted_files, freed_bytes) = tokio::task::spawn_blocking(move || {
+            let mut del = 0usize;
+            let mut freed = 0u64;
+            for name in filenames {
+                let (d, b) = delete_named_mp4_in_dir(&dir, &name);
+                del += d;
+                freed += b;
+            }
+            (del, freed)
+        })
+        .await
+        .unwrap_or((0, 0));
 
-        if let Err(err) = self.db.clear_all_incidents_now().await {
-            tracing::error!("Failed flushing all incidents: {err}");
-        }
         let stats = self.clip_storage_stats().await;
         self.broadcast_snapshot().await;
         IncidentClearResult {

@@ -27,6 +27,18 @@ pub(crate) async fn post_clear_clips(State(st): State<Arc<SupervisorState>>) -> 
     }))
 }
 
+pub(crate) async fn post_clear_clips_global(
+    State(st): State<Arc<SupervisorState>>,
+) -> impl IntoResponse {
+    let res = st.clear_all_clips_global().await;
+    Json(serde_json::json!({
+        "ok": true,
+        "deleted_files": res.deleted_files,
+        "freed_bytes": res.freed_bytes,
+        "stats": res.stats,
+    }))
+}
+
 pub(crate) async fn post_delete_clip(
     State(st): State<Arc<SupervisorState>>,
     Path(filename): Path<String>,
