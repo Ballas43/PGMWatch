@@ -216,17 +216,24 @@ impl SupervisorState {
             }
             updated
         };
+        let prev_show_id = self.show.read().await.show_id.clone();
         for inc in resolved_incidents {
-            self.db.enqueue(DbCommand::UpsertIncident(inc)).await;
+            self.db
+                .enqueue(DbCommand::UpsertIncident {
+                    show_id: prev_show_id.clone(),
+                    incident: inc,
+                })
+                .await;
         }
         self.persist_show_preset(&preset).await;
         let target_show_id = preset.show_id.clone();
         *self.show.write().await = preset;
-        // Flush any queued samples from the previous show before loading the target show's history.
+        // Flush any queued samples/incidents from the previous show before loading the target show's history.
         self.db.flush_pending().await;
         let show_matches = self.db.load_matches(&target_show_id).await.unwrap_or_default();
         let show_active_match = show_matches.iter().find(|m| m.ended_at.is_none()).cloned();
         let show_overrides = self.db.load_overrides(&target_show_id).await.unwrap_or_default();
+        let show_incidents = self.db.load_incidents(&target_show_id).await.unwrap_or_default();
         let show_samples = self
             .db
             .load_grid_samples(&target_show_id, None)
@@ -235,6 +242,7 @@ impl SupervisorState {
         *self.active_match.write().await = show_active_match;
         *self.matches.write().await = show_matches;
         *self.overrides.write().await = show_overrides;
+        *self.incidents.write().await = show_incidents;
         {
             let mut cache = self.grid_samples.write().await;
             cache.clear();

@@ -19,7 +19,10 @@ pub enum DbCommand {
         show_id: String,
         sample: GridSample,
     },
-    UpsertIncident(IncidentRecord),
+    UpsertIncident {
+        show_id: String,
+        incident: IncidentRecord,
+    },
     AcknowledgeIncident(String),
     UpsertMatch(MatchMarker),
     UpsertOverride {
@@ -146,11 +149,12 @@ impl DbHandle {
         Ok(samples)
     }
 
-    pub async fn load_incidents(&self) -> anyhow::Result<Vec<IncidentRecord>> {
+    pub async fn load_incidents(&self, show_id: &str) -> anyhow::Result<Vec<IncidentRecord>> {
         let rows = sqlx::query(
             "SELECT id, channel_id, channel_name, group_id, fault, severity, started_at, resolved_at, duration_secs, clip_filename, acknowledged, detail
-             FROM incidents ORDER BY started_at DESC LIMIT 500",
+             FROM incidents WHERE show_id = ?1 ORDER BY started_at DESC LIMIT 500",
         )
+        .bind(show_id)
         .fetch_all(&self.pool)
         .await?;
 
@@ -313,9 +317,10 @@ impl DbHandle {
         Ok(res.rows_affected())
     }
 
-    pub async fn clear_resolved_incidents_now(&self) -> anyhow::Result<u64> {
+    pub async fn clear_resolved_incidents_now(&self, show_id: &str) -> anyhow::Result<u64> {
         self.flush_pending().await;
-        let res = sqlx::query("DELETE FROM incidents WHERE resolved_at IS NOT NULL")
+        let res = sqlx::query("DELETE FROM incidents WHERE show_id = ?1 AND resolved_at IS NOT NULL")
+            .bind(show_id)
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())
@@ -418,6 +423,10 @@ impl DbHandle {
                 .bind(show_id)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM incidents WHERE show_id = ?1")
+                .bind(show_id)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(res.rows_affected() > 0)
@@ -494,6 +503,7 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
 
         CREATE TABLE IF NOT EXISTS incidents (
             id TEXT PRIMARY KEY,
+            show_id TEXT NOT NULL DEFAULT '',
             channel_id TEXT NOT NULL,
             channel_name TEXT NOT NULL,
             group_id TEXT NOT NULL,
@@ -622,10 +632,29 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
             .await?;
     }
 
+    let inc_cols = sqlx::query("PRAGMA table_info(incidents)")
+        .fetch_all(pool)
+        .await?;
+    let inc_has_show_id = inc_cols
+        .iter()
+        .any(|r| r.try_get::<String, _>("name").is_ok_and(|n| n == "show_id"));
+    if !inc_has_show_id {
+        sqlx::query("ALTER TABLE incidents ADD COLUMN show_id TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE incidents SET show_id = ?1 WHERE show_id = ''")
+            .bind(&default_show_id)
+            .execute(pool)
+            .await?;
+    }
+
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_grid_samples_show_bucket ON grid_samples (show_id, bucket_utc)")
         .execute(pool)
         .await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_overrides_show ON manual_overrides (show_id, updated_at DESC)")
+        .execute(pool)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_incidents_show_started ON incidents (show_id, started_at DESC)")
         .execute(pool)
         .await?;
     Ok(())
@@ -755,12 +784,15 @@ async fn apply_command(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, cmd: &DbCom
             .execute(&mut **tx)
             .await?;
         }
-        DbCommand::UpsertIncident(inc) => {
+        DbCommand::UpsertIncident {
+            show_id,
+            incident: inc,
+        } => {
             let fault_str = serde_json::to_string(&inc.fault)?.trim_matches('"').to_string();
             let sev_str = serde_json::to_string(&inc.severity)?.trim_matches('"').to_string();
             sqlx::query(
-                "INSERT INTO incidents (id, channel_id, channel_name, group_id, fault, severity, started_at, resolved_at, duration_secs, clip_filename, acknowledged, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "INSERT INTO incidents (id, show_id, channel_id, channel_name, group_id, fault, severity, started_at, resolved_at, duration_secs, clip_filename, acknowledged, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(id) DO UPDATE SET
                    severity=excluded.severity, resolved_at=excluded.resolved_at,
                    duration_secs=excluded.duration_secs,
@@ -768,6 +800,7 @@ async fn apply_command(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, cmd: &DbCom
                    acknowledged=excluded.acknowledged, detail=excluded.detail",
             )
             .bind(&inc.id)
+            .bind(show_id)
             .bind(&inc.channel_id)
             .bind(&inc.channel_name)
             .bind(&inc.group_id)
@@ -937,24 +970,43 @@ mod tests {
             acknowledged: true,
             detail: "resolved".into(),
         };
-        db.enqueue(DbCommand::UpsertIncident(active_inc)).await;
-        db.enqueue(DbCommand::UpsertIncident(resolved_inc)).await;
+        db.enqueue(DbCommand::UpsertIncident {
+            show_id: "show-1".into(),
+            incident: active_inc,
+        })
+        .await;
+        db.enqueue(DbCommand::UpsertIncident {
+            show_id: "show-1".into(),
+            incident: resolved_inc.clone(),
+        })
+        .await;
+        let mut other_show_inc = resolved_inc;
+        other_show_inc.id = "inc-other-show".into();
+        other_show_inc.clip_filename = None;
+        db.enqueue(DbCommand::UpsertIncident {
+            show_id: "show-2".into(),
+            incident: other_show_inc,
+        })
+        .await;
 
         // Clearing clips must flush pending batch first so nulling isn't overwritten.
         assert_eq!(db.clear_clips_now().await.unwrap(), 2);
-        let after_clips = db.load_incidents().await.unwrap();
+        let after_clips = db.load_incidents("show-1").await.unwrap();
         assert_eq!(after_clips.len(), 2);
         assert!(after_clips.iter().all(|i| i.clip_filename.is_none()));
 
-        assert_eq!(db.clear_resolved_incidents_now().await.unwrap(), 1);
-        let after_resolved = db.load_incidents().await.unwrap();
+        assert_eq!(db.clear_resolved_incidents_now("show-1").await.unwrap(), 1);
+        let after_resolved = db.load_incidents("show-1").await.unwrap();
         assert_eq!(after_resolved.len(), 1);
         assert_eq!(after_resolved[0].id, "inc-open");
+        // Other show's resolved incident must remain untouched.
+        assert_eq!(db.load_incidents("show-2").await.unwrap().len(), 1);
 
         // Closing stale open incidents on startup converts prior-session rows into clearable history.
         assert_eq!(db.close_stale_open_incidents_now().await.unwrap(), 1);
-        assert_eq!(db.clear_resolved_incidents_now().await.unwrap(), 1);
-        assert!(db.load_incidents().await.unwrap().is_empty());
+        assert_eq!(db.clear_resolved_incidents_now("show-1").await.unwrap(), 1);
+        assert!(db.load_incidents("show-1").await.unwrap().is_empty());
+        assert_eq!(db.load_incidents("show-2").await.unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

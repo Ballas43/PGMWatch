@@ -172,7 +172,7 @@ impl SupervisorState {
         if let Err(err) = db.close_stale_open_incidents_now().await {
             tracing::warn!("Failed closing stale incidents on startup: {err}");
         }
-        let incidents = db.load_incidents().await.unwrap_or_default();
+        let incidents = db.load_incidents(&show.show_id).await.unwrap_or_default();
         let initial_grid_samples = db
             .load_grid_samples(&show.show_id, None)
             .await
@@ -389,8 +389,12 @@ impl SupervisorState {
                 }
             }
         }
+        let show_id = self.show.read().await.show_id.clone();
         self.db
-            .enqueue(pgmwatch_core::db::DbCommand::UpsertIncident(inc.clone()))
+            .enqueue(pgmwatch_core::db::DbCommand::UpsertIncident {
+                show_id,
+                incident: inc.clone(),
+            })
             .await;
         let _ = self.ws_tx.send(WsBroadcast::Incident { incident: inc });
     }

@@ -598,8 +598,12 @@ impl SupervisorState {
                 };
 
                 if let Some(inc) = updated_existing {
+                    let show_id = self.show.read().await.show_id.clone();
                     self.db
-                        .enqueue(DbCommand::UpsertIncident(inc.clone()))
+                        .enqueue(DbCommand::UpsertIncident {
+                            show_id,
+                            incident: inc.clone(),
+                        })
                         .await;
                     let _ = self.ws_tx.send(WsBroadcast::Incident { incident: inc });
                 } else {
@@ -884,7 +888,13 @@ impl SupervisorState {
                     self.push_incident(inc).await;
                 }
                 if let Some(inc) = resolved_inc {
-                    self.db.enqueue(DbCommand::UpsertIncident(inc.clone())).await;
+                    let show_id = self.show.read().await.show_id.clone();
+                    self.db
+                        .enqueue(DbCommand::UpsertIncident {
+                            show_id,
+                            incident: inc.clone(),
+                        })
+                        .await;
                     let _ = self.ws_tx.send(WsBroadcast::Incident { incident: inc });
                 }
 
