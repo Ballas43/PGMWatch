@@ -41,13 +41,22 @@ struct AccountingResponse {
 }
 
 pub(super) async fn get_accounting(State(st): State<Arc<SupervisorState>>) -> impl IntoResponse {
-    let samples = st.db.load_grid_samples(None).await.unwrap_or_default();
+    let (show_id, show_channels, sched_start, sched_end) = {
+        let s = st.show.read().await;
+        (
+            s.show_id.clone(),
+            s.channels.clone(),
+            s.scheduled_start_at,
+            s.scheduled_end_at,
+        )
+    };
+    let samples = st
+        .db
+        .load_grid_samples(&show_id, None)
+        .await
+        .unwrap_or_default();
     let overrides = st.overrides.read().await.clone();
     let matches = st.matches.read().await.clone();
-    let (show_channels, sched_start, sched_end) = {
-        let s = st.show.read().await;
-        (s.channels.clone(), s.scheduled_start_at, s.scheduled_end_at)
-    };
     let merged = filter_samples_by_window(
         prepare_accounting_samples(
             &apply_overrides_to_samples(&samples, &overrides),
@@ -67,7 +76,11 @@ pub(super) async fn get_accounting(State(st): State<Arc<SupervisorState>>) -> im
 
 pub(super) async fn download_xlsx(State(st): State<Arc<SupervisorState>>) -> Response {
     let snap = st.snapshot().await;
-    let samples = st.db.load_grid_samples(None).await.unwrap_or_default();
+    let samples = st
+        .db
+        .load_grid_samples(&snap.show.show_id, None)
+        .await
+        .unwrap_or_default();
     let overrides = st.overrides.read().await.clone();
     match build_accounting_workbook(
         &snap.show,
@@ -215,8 +228,14 @@ pub(super) async fn post_override(
         operator_note: body.operator_note.chars().take(240).collect(),
         updated_at: Utc::now(),
     };
+    let show_id = st.show.read().await.show_id.clone();
     st.overrides.write().await.insert(0, ov.clone());
-    st.db.enqueue(DbCommand::UpsertOverride(ov.clone())).await;
+    st.db
+        .enqueue(DbCommand::UpsertOverride {
+            show_id,
+            override_item: ov.clone(),
+        })
+        .await;
     Json(ov).into_response()
 }
 

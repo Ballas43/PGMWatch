@@ -84,14 +84,15 @@ impl SupervisorState {
     }
 
     pub async fn reset_accounting(&self) {
+        let show_id = self.show.read().await.show_id.clone();
         *self.active_match.write().await = None;
         self.matches.write().await.clear();
         self.overrides.write().await.clear();
         self.grid_samples.write().await.clear();
         *self.combined_pcv.write().await = 0;
         *self.hours_watched.write().await = 0.0;
-        if let Err(err) = self.db.reset_accounting_now().await {
-            tracing::error!("Failed resetting accounting tables: {err}");
+        if let Err(err) = self.db.reset_accounting_now(&show_id).await {
+            tracing::error!("Failed resetting accounting tables for show {show_id}: {err}");
         }
         self.broadcast_snapshot().await;
     }
@@ -219,7 +220,28 @@ impl SupervisorState {
             self.db.enqueue(DbCommand::UpsertIncident(inc)).await;
         }
         self.persist_show_preset(&preset).await;
+        let target_show_id = preset.show_id.clone();
         *self.show.write().await = preset;
+        // Flush any queued samples from the previous show before loading the target show's history.
+        self.db.flush_pending().await;
+        let show_matches = self.db.load_matches(&target_show_id).await.unwrap_or_default();
+        let show_active_match = show_matches.iter().find(|m| m.ended_at.is_none()).cloned();
+        let show_overrides = self.db.load_overrides(&target_show_id).await.unwrap_or_default();
+        let show_samples = self
+            .db
+            .load_grid_samples(&target_show_id, None)
+            .await
+            .unwrap_or_default();
+        *self.active_match.write().await = show_active_match;
+        *self.matches.write().await = show_matches;
+        *self.overrides.write().await = show_overrides;
+        {
+            let mut cache = self.grid_samples.write().await;
+            cache.clear();
+            for s in show_samples {
+                cache.insert((s.bucket_utc, s.channel_id.clone()), s);
+            }
+        }
         self.recompute_live_accounting_totals().await;
         self.spawn_enabled_workers().await;
         self.sync_tiktok_subscriptions().await;
