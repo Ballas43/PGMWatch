@@ -180,11 +180,12 @@ impl AvSyncTracker {
 
         // Split A/V DASH streams (e.g. Facebook) download video and audio over two independent
         // HTTP connections. Segment-offset differences between the two download threads (even 6s+)
-        // are NOT broadcast lip-sync drift; only actual track starvation (>6s gap where one track
-        // stops arriving while the other advances) is a real A/V sync failure, and it must recover
-        // immediately once both tracks resume delivering frames.
+        // and transient 6-10s CDN video-segment fetch stalls are NOT broadcast lip-sync drift;
+        // only sustained single-track starvation (>12s gap where one track stops arriving while
+        // the other advances) surfaces as a sync/track failure, and it recovers immediately once
+        // both tracks resume delivering frames.
         if self.split_av_pair {
-            let stalled = wall_delta_ms.abs() > 6_000.0;
+            let stalled = wall_delta_ms.abs() > 12_000.0;
             if stalled {
                 let clamped = wall_delta_ms.clamp(-5_000.0, 5_000.0);
                 self.smoothed_drift_ms = smooth_av_sync(self.smoothed_drift_ms, clamped);
@@ -565,21 +566,32 @@ mod tests {
             );
         }
 
-        // Genuine 7-second video track stall while audio keeps advancing MUST still alert
+        // Transient 8-second Facebook CDN video-segment fetch hiccup must NOT false-alarm
+        for i in 200..400 {
+            let now = t0 + Duration::from_millis(i * 40);
+            let ap = 20_000 + (i as i64) * 40;
+            let hiccup_drift = tracker.push_audio(ap, now);
+            assert!(
+                hiccup_drift.abs() < 1.0,
+                "split-DASH 8s CDN video fetch hiccup must not false-alarm: {hiccup_drift}"
+            );
+        }
+
+        // Genuine >12-second video track stall while audio keeps advancing MUST still alert
         let mut stall_drift = 0.0;
-        for i in 200..380 {
+        for i in 400..540 {
             let now = t0 + Duration::from_millis(i * 40);
             let ap = 20_000 + (i as i64) * 40;
             stall_drift = tracker.push_audio(ap, now);
         }
         assert!(
             stall_drift > 500.0,
-            "split-DASH real track stall (>6s) must surface as A/V sync drift, got {stall_drift}"
+            "split-DASH real track stall (>12s) must surface as A/V sync drift, got {stall_drift}"
         );
 
         // As soon as video resumes delivering frames (even 6s ahead in playlist), must recover to 0ms
-        let t_rec = t0 + Duration::from_millis(381 * 40);
-        let recovered = tracker.push_video(20_000 + 381 * 40 + 6_000, t_rec);
+        let t_rec = t0 + Duration::from_millis(541 * 40);
+        let recovered = tracker.push_video(20_000 + 541 * 40 + 6_000, t_rec);
         assert!(
             recovered.abs() < 1.0,
             "split-DASH must recover to 0ms once both tracks resume, got {recovered}"

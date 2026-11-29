@@ -1,13 +1,18 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
 use pgmwatch_core::models::FaultKind;
+use std::collections::VecDeque;
 
 pub struct VideoSimdAnalyzer {
     pub width: usize,
     pub height: usize,
     prev_y: Option<Vec<u8>>,
+    elapsed_ms: u64,
     frozen_ms: u64,
     black_ms: u64,
+    recent_luma_mean: f32,
+    pre_black_luma: f32,
+    recent_blinks_ms: VecDeque<u64>,
     macroblock_ms: u64,
 }
 
@@ -28,16 +33,24 @@ impl VideoSimdAnalyzer {
             width,
             height,
             prev_y: None,
+            elapsed_ms: 0,
             frozen_ms: 0,
             black_ms: 0,
+            recent_luma_mean: 0.0,
+            pre_black_luma: 0.0,
+            recent_blinks_ms: VecDeque::with_capacity(8),
             macroblock_ms: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.prev_y = None;
+        self.elapsed_ms = 0;
         self.frozen_ms = 0;
         self.black_ms = 0;
+        self.recent_luma_mean = 0.0;
+        self.pre_black_luma = 0.0;
+        self.recent_blinks_ms.clear();
         self.macroblock_ms = 0;
     }
 
@@ -90,19 +103,42 @@ impl VideoSimdAnalyzer {
 
         let blockiness_score = compute_block_gradient_ratio(slice, self.width, self.height);
 
+        self.elapsed_ms = self.elapsed_ms.saturating_add(frame_interval_ms);
         let mut faults = Vec::new();
 
-        // Black & 100ms blink: TV-range black near Y=16 & variance near 0
+        // Black (>=500ms) & hard-edge persistent Video Blink:
+        // Require abrupt cut from bright video (pre_black_luma > 40 and return mean > 40,
+        // rejecting smooth fade-to-black scene transitions) AND >=2 blinks within 15s
+        // (real SDI/HDMI signal flicker rather than a single stinger dip-to-black).
         if mean <= 19.5 && variance <= 4.5 {
+            if self.black_ms == 0 {
+                self.pre_black_luma = self.recent_luma_mean;
+            }
             self.black_ms += frame_interval_ms;
             if self.black_ms >= 500 {
                 faults.push(FaultKind::VideoBlack);
             }
         } else {
-            if (80..500).contains(&self.black_ms) {
-                faults.push(FaultKind::VideoBlink);
+            if (80..500).contains(&self.black_ms) && self.pre_black_luma > 40.0 && mean > 40.0 {
+                let now_ms = self.elapsed_ms;
+                while let Some(&ts) = self.recent_blinks_ms.front() {
+                    if now_ms.saturating_sub(ts) > 15_000 {
+                        self.recent_blinks_ms.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                self.recent_blinks_ms.push_back(now_ms);
+                if self.recent_blinks_ms.len() >= 2 {
+                    faults.push(FaultKind::VideoBlink);
+                }
             }
             self.black_ms = 0;
+            self.recent_luma_mean = if self.recent_luma_mean < 1.0 {
+                mean
+            } else {
+                self.recent_luma_mean * 0.65 + mean * 0.35
+            };
         }
 
         // Frozen feed: require BOTH low global MAD (<0.25) AND <0.4% changed pixels (>=3 luma steps)
@@ -116,7 +152,11 @@ impl VideoSimdAnalyzer {
             self.frozen_ms = 0;
         }
 
-        if avg_qp > 44.0 || blockiness_score > 3.2 {
+        // Macroblocking: gate the bitrate-per-pixel QP proxy and blockiness score with active motion
+        // so static/low-motion VBR scenes (waiting screens, draft/ban UI, caster desk) never false-alarm.
+        let low_bpp_under_motion = avg_qp > 44.0 && frame_mad >= 2.0 && changed_pct >= 2.5;
+        let severe_blockiness_under_motion = blockiness_score > 3.8 && frame_mad >= 1.5;
+        if low_bpp_under_motion || severe_blockiness_under_motion {
             self.macroblock_ms += frame_interval_ms;
             if self.macroblock_ms >= 5000 {
                 faults.push(FaultKind::VideoMacroblocking);
@@ -217,5 +257,49 @@ mod tests {
                 res.changed_pct
             );
         }
+    }
+
+    #[test]
+    fn test_static_low_bitrate_vbr_does_not_trigger_macroblocking() {
+        let mut simd = VideoSimdAnalyzer::new(false);
+        let static_screen = vec![110u8; 160 * 90];
+        for _ in 0..30 {
+            let res = simd.analyze_y_plane(&static_screen, 250, 48.0);
+            assert!(
+                !res.faults.contains(&FaultKind::VideoMacroblocking),
+                "Static waiting/draft screen with low VBR bitrate must not trigger VideoMacroblocking"
+            );
+        }
+    }
+
+    #[test]
+    fn test_video_blink_ignores_single_fade_and_catches_repeated_hard_flicker() {
+        let mut simd = VideoSimdAnalyzer::new(false);
+        let bright = vec![130u8; 160 * 90];
+        let black = vec![16u8; 160 * 90];
+
+        // Warm up on bright video
+        for _ in 0..4 {
+            let res = simd.analyze_y_plane(&bright, 200, 22.0);
+            assert!(!res.faults.contains(&FaultKind::VideoBlink));
+        }
+        // Single 200ms hard dip-to-black -> below 2-in-15s threshold (could be a single stinger cut)
+        let _ = simd.analyze_y_plane(&black, 200, 22.0);
+        let res1 = simd.analyze_y_plane(&bright, 200, 22.0);
+        assert!(
+            !res1.faults.contains(&FaultKind::VideoBlink),
+            "Single isolated dip-to-black must not trigger VideoBlink"
+        );
+
+        // Second 200ms hard-cut black blink 1s later -> real signal flicker MUST trigger
+        for _ in 0..4 {
+            let _ = simd.analyze_y_plane(&bright, 200, 22.0);
+        }
+        let _ = simd.analyze_y_plane(&black, 200, 22.0);
+        let res2 = simd.analyze_y_plane(&bright, 200, 22.0);
+        assert!(
+            res2.faults.contains(&FaultKind::VideoBlink),
+            "Repeated hard-cut black blinks within 15s must trigger VideoBlink"
+        );
     }
 }
