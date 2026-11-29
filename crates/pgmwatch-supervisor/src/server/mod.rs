@@ -38,6 +38,7 @@ pub fn build_router(state: Arc<SupervisorState>) -> Router {
         .route("/api/accounting/reset", post(routes::post_reset_accounting))
         .route("/api/clips/stats", get(routes::get_clips_stats))
         .route("/api/clips/clear", post(routes::post_clear_clips))
+        .route("/api/clips/clear-global", post(routes::post_clear_clips_global))
         .route("/api/clips/{filename}/delete", post(routes::post_delete_clip))
         .route("/api/incidents/clear", post(routes::post_clear_resolved_incidents))
         .route("/api/incidents/flush", post(routes::post_flush_all_incidents))

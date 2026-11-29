@@ -77,11 +77,21 @@ impl DbHandle {
 
     pub async fn checkpoint_wal_now(&self) {
         self.flush_pending().await;
+        self.reclaim_free_pages().await;
         if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&self.pool)
             .await
         {
             tracing::warn!("SQLite WAL checkpoint on shutdown failed: {err}");
+        }
+    }
+
+    async fn reclaim_free_pages(&self) {
+        if let Err(err) = sqlx::query("PRAGMA incremental_vacuum")
+            .execute(&self.pool)
+            .await
+        {
+            tracing::debug!("SQLite incremental_vacuum skipped: {err}");
         }
     }
 
@@ -290,6 +300,7 @@ impl DbHandle {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.reclaim_free_pages().await;
         Ok(())
     }
 
@@ -300,7 +311,36 @@ impl DbHandle {
         }
     }
 
-    pub async fn clear_clips_now(&self) -> anyhow::Result<u64> {
+    /// Clear clip links for `show_id` only and return the filenames exclusively owned by this show.
+    pub async fn clear_clips_now(&self, show_id: &str) -> anyhow::Result<Vec<String>> {
+        self.flush_pending().await;
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "SELECT DISTINCT clip_filename FROM incidents
+             WHERE show_id = ?1 AND clip_filename IS NOT NULL
+               AND clip_filename NOT IN (
+                   SELECT clip_filename FROM incidents WHERE show_id != ?1 AND clip_filename IS NOT NULL
+               )",
+        )
+        .bind(show_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut filenames = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(name) = row.try_get::<String, _>("clip_filename") {
+                filenames.push(name);
+            }
+        }
+        sqlx::query("UPDATE incidents SET clip_filename = NULL WHERE show_id = ?1 AND clip_filename IS NOT NULL")
+            .bind(show_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(filenames)
+    }
+
+    /// Clear clip links across every show (global disk cleanup).
+    pub async fn clear_all_clips_global_now(&self) -> anyhow::Result<u64> {
         self.flush_pending().await;
         let res = sqlx::query("UPDATE incidents SET clip_filename = NULL WHERE clip_filename IS NOT NULL")
             .execute(&self.pool)
@@ -317,13 +357,39 @@ impl DbHandle {
         Ok(res.rows_affected())
     }
 
-    pub async fn clear_resolved_incidents_now(&self, show_id: &str) -> anyhow::Result<u64> {
+    /// Delete resolved incidents for `show_id` only and return `(rows_deleted, exclusively_owned_clip_filenames)`.
+    pub async fn clear_resolved_incidents_now(
+        &self,
+        show_id: &str,
+    ) -> anyhow::Result<(u64, Vec<String>)> {
         self.flush_pending().await;
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "SELECT DISTINCT clip_filename FROM incidents
+             WHERE show_id = ?1 AND resolved_at IS NOT NULL AND clip_filename IS NOT NULL
+               AND clip_filename NOT IN (
+                   SELECT clip_filename FROM incidents
+                   WHERE (show_id != ?1 OR resolved_at IS NULL) AND clip_filename IS NOT NULL
+               )",
+        )
+        .bind(show_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut filenames = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(name) = row.try_get::<String, _>("clip_filename") {
+                filenames.push(name);
+            }
+        }
         let res = sqlx::query("DELETE FROM incidents WHERE show_id = ?1 AND resolved_at IS NOT NULL")
             .bind(show_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(res.rows_affected())
+        tx.commit().await?;
+        if res.rows_affected() > 0 {
+            self.reclaim_free_pages().await;
+        }
+        Ok((res.rows_affected(), filenames))
     }
 
     /// Close any lingering `resolved_at IS NULL` incidents left behind by a prior process exit.
@@ -339,12 +405,33 @@ impl DbHandle {
         Ok(res.rows_affected())
     }
 
-    pub async fn clear_all_incidents_now(&self) -> anyhow::Result<u64> {
+    /// Delete all incidents for `show_id` only and return the clip filenames exclusively owned by this show.
+    pub async fn clear_all_incidents_now(&self, show_id: &str) -> anyhow::Result<Vec<String>> {
         self.flush_pending().await;
-        let res = sqlx::query("DELETE FROM incidents")
-            .execute(&self.pool)
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "SELECT DISTINCT clip_filename FROM incidents
+             WHERE show_id = ?1 AND clip_filename IS NOT NULL
+               AND clip_filename NOT IN (
+                   SELECT clip_filename FROM incidents WHERE show_id != ?1 AND clip_filename IS NOT NULL
+               )",
+        )
+        .bind(show_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut filenames = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(name) = row.try_get::<String, _>("clip_filename") {
+                filenames.push(name);
+            }
+        }
+        sqlx::query("DELETE FROM incidents WHERE show_id = ?1")
+            .bind(show_id)
+            .execute(&mut *tx)
             .await?;
-        Ok(res.rows_affected())
+        tx.commit().await?;
+        self.reclaim_free_pages().await;
+        Ok(filenames)
     }
 
     pub async fn load_latest_show_with_ts(&self) -> anyhow::Result<Option<(ShowPreset, DateTime<Utc>)>> {
@@ -403,14 +490,31 @@ impl DbHandle {
         }
     }
 
-    pub async fn delete_show_now(&self, show_id: &str) -> anyhow::Result<bool> {
+    /// Delete a show and all its scoped data, returning `(deleted, exclusively_owned_clip_filenames)`.
+    pub async fn delete_show_now(&self, show_id: &str) -> anyhow::Result<(bool, Vec<String>)> {
         self.flush_pending().await;
         let mut tx = self.pool.begin().await?;
         let res = sqlx::query("DELETE FROM shows WHERE show_id = ?1")
             .bind(show_id)
             .execute(&mut *tx)
             .await?;
+        let mut orphan_clips = Vec::new();
         if res.rows_affected() > 0 {
+            let rows = sqlx::query(
+                "SELECT DISTINCT clip_filename FROM incidents
+                 WHERE show_id = ?1 AND clip_filename IS NOT NULL
+                   AND clip_filename NOT IN (
+                       SELECT clip_filename FROM incidents WHERE show_id != ?1 AND clip_filename IS NOT NULL
+                   )",
+            )
+            .bind(show_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for row in rows {
+                if let Ok(name) = row.try_get::<String, _>("clip_filename") {
+                    orphan_clips.push(name);
+                }
+            }
             sqlx::query("DELETE FROM grid_samples WHERE show_id = ?1")
                 .bind(show_id)
                 .execute(&mut *tx)
@@ -429,7 +533,10 @@ impl DbHandle {
                 .await?;
         }
         tx.commit().await?;
-        Ok(res.rows_affected() > 0)
+        if res.rows_affected() > 0 {
+            self.reclaim_free_pages().await;
+        }
+        Ok((res.rows_affected() > 0, orphan_clips))
     }
 
     pub async fn set_active_show_id_now(&self, show_id: &str) -> anyhow::Result<()> {
@@ -648,7 +755,8 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
             .await?;
     }
 
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_grid_samples_show_bucket ON grid_samples (show_id, bucket_utc)")
+    // `PRIMARY KEY (show_id, bucket_utc, channel_id)` already indexes `(show_id, bucket_utc)` natively.
+    sqlx::query("DROP INDEX IF EXISTS idx_grid_samples_show_bucket")
         .execute(pool)
         .await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_overrides_show ON manual_overrides (show_id, updated_at DESC)")
@@ -657,6 +765,24 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_incidents_show_started ON incidents (show_id, started_at DESC)")
         .execute(pool)
         .await?;
+
+    // Switch legacy `auto_vacuum = NONE` databases to `INCREMENTAL` once on a single pinned
+    // connection so `PRAGMA auto_vacuum = INCREMENTAL` and `VACUUM` are guaranteed to share it.
+    let mut conn = pool.acquire().await?;
+    let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap_or(0);
+    if auto_vacuum == 0 {
+        if let Err(err) = sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
+            .execute(&mut *conn)
+            .await
+        {
+            tracing::warn!("Failed setting SQLite auto_vacuum=INCREMENTAL: {err}");
+        } else if let Err(err) = sqlx::query("VACUUM").execute(&mut *conn).await {
+            tracing::warn!("Failed initial SQLite VACUUM for incremental auto_vacuum: {err}");
+        }
+    }
     Ok(())
 }
 
@@ -982,20 +1108,24 @@ mod tests {
         .await;
         let mut other_show_inc = resolved_inc;
         other_show_inc.id = "inc-other-show".into();
-        other_show_inc.clip_filename = None;
+        other_show_inc.clip_filename = Some("ch-2_other.mp4".into());
         db.enqueue(DbCommand::UpsertIncident {
             show_id: "show-2".into(),
             incident: other_show_inc,
         })
         .await;
 
-        // Clearing clips must flush pending batch first so nulling isn't overwritten.
-        assert_eq!(db.clear_clips_now().await.unwrap(), 2);
+        // Clearing clips for show-1 must flush pending batch first and leave show-2 untouched.
+        let cleared_files = db.clear_clips_now("show-1").await.unwrap();
+        assert_eq!(cleared_files.len(), 2);
         let after_clips = db.load_incidents("show-1").await.unwrap();
         assert_eq!(after_clips.len(), 2);
         assert!(after_clips.iter().all(|i| i.clip_filename.is_none()));
+        let show2_after = db.load_incidents("show-2").await.unwrap();
+        assert_eq!(show2_after.len(), 1);
+        assert_eq!(show2_after[0].clip_filename.as_deref(), Some("ch-2_other.mp4"));
 
-        assert_eq!(db.clear_resolved_incidents_now("show-1").await.unwrap(), 1);
+        assert_eq!(db.clear_resolved_incidents_now("show-1").await.unwrap().0, 1);
         let after_resolved = db.load_incidents("show-1").await.unwrap();
         assert_eq!(after_resolved.len(), 1);
         assert_eq!(after_resolved[0].id, "inc-open");
@@ -1004,7 +1134,7 @@ mod tests {
 
         // Closing stale open incidents on startup converts prior-session rows into clearable history.
         assert_eq!(db.close_stale_open_incidents_now().await.unwrap(), 1);
-        assert_eq!(db.clear_resolved_incidents_now("show-1").await.unwrap(), 1);
+        assert_eq!(db.clear_resolved_incidents_now("show-1").await.unwrap().0, 1);
         assert!(db.load_incidents("show-1").await.unwrap().is_empty());
         assert_eq!(db.load_incidents("show-2").await.unwrap().len(), 1);
 
@@ -1049,8 +1179,8 @@ mod tests {
         let all = db.list_shows_now().await.unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(db.get_show_now("show-beta").await.unwrap().unwrap().title, "Beta Event");
-        assert!(db.delete_show_now("show-beta").await.unwrap());
-        assert!(!db.delete_show_now("show-beta").await.unwrap());
+        assert!(db.delete_show_now("show-beta").await.unwrap().0);
+        assert!(!db.delete_show_now("show-beta").await.unwrap().0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -576,13 +576,16 @@ impl SupervisorState {
             } => {
                 // Read channel metadata BEFORE locking `incidents` to preserve lock ordering
                 // (`channels` -> `incidents`) and eliminate AB-BA deadlocks.
-                let ch_name = self
+                // Drop stale ClipSaved messages from a stopping worker after a show switch.
+                let Some(ch_name) = self
                     .channels
                     .read()
                     .await
                     .get(&channel_id)
                     .map(|c| (c.config.name.clone(), c.config.group_id.clone()))
-                    .unwrap_or_else(|| (channel_id.clone(), "default".into()));
+                else {
+                    return;
+                };
 
                 let updated_existing = {
                     let mut incidents = self.incidents.write().await;
