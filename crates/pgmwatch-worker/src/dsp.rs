@@ -24,7 +24,11 @@ pub struct AudioDspAnalyzer {
     self_lufs_history: VecDeque<f32>,
     lufs_bad_ms: u64,
     dead_air_ms: u64,
-    micro_silence_ms: u64,
+    audio_elapsed_ms: u64,
+    micro_dropout_ms: u64,
+    micro_dropout_pre_dbfs: f32,
+    recent_active_dbfs: f32,
+    recent_micro_dropouts_ms: VecDeque<u64>,
     missing_channel_ms: u64,
     phase_inv_ms: u64,
     hum_ms: u64,
@@ -68,7 +72,11 @@ impl AudioDspAnalyzer {
             self_lufs_history: VecDeque::with_capacity(180),
             lufs_bad_ms: 0,
             dead_air_ms: 0,
-            micro_silence_ms: 0,
+            audio_elapsed_ms: 0,
+            micro_dropout_ms: 0,
+            micro_dropout_pre_dbfs: -96.0,
+            recent_active_dbfs: -96.0,
+            recent_micro_dropouts_ms: VecDeque::with_capacity(8),
             missing_channel_ms: 0,
             phase_inv_ms: 0,
             hum_ms: 0,
@@ -112,7 +120,11 @@ impl AudioDspAnalyzer {
         self.self_lufs_history.clear();
         self.lufs_bad_ms = 0;
         self.dead_air_ms = 0;
-        self.micro_silence_ms = 0;
+        self.audio_elapsed_ms = 0;
+        self.micro_dropout_ms = 0;
+        self.micro_dropout_pre_dbfs = -96.0;
+        self.recent_active_dbfs = -96.0;
+        self.recent_micro_dropouts_ms.clear();
         self.missing_channel_ms = 0;
         self.phase_inv_ms = 0;
         self.hum_ms = 0;
@@ -255,22 +267,80 @@ impl AudioDspAnalyzer {
             faults.push(FaultKind::AudioClipping);
         }
 
-        // Micro-silence (< -85 dBFS for 30-500ms) and dead air (< -65 dBFS for 5s)
-        if combined_dbfs < -85.0 {
-            self.micro_silence_ms += block_ms;
-            self.dead_air_ms += block_ms;
-        } else if combined_dbfs < -65.0 {
-            self.micro_silence_ms = 0;
+        // Dead air (< -65 dBFS for 5s)
+        if combined_dbfs < -65.0 {
             self.dead_air_ms += block_ms;
         } else {
-            if (30..=500).contains(&self.micro_silence_ms) {
-                faults.push(FaultKind::AudioMicroSilence);
-            }
-            self.micro_silence_ms = 0;
             self.dead_air_ms = 0;
         }
         if self.dead_air_ms >= 5000 {
             faults.push(FaultKind::AudioDeadAir);
+        }
+
+        // Hard-edge digital micro-silence / audio dropout detector (10ms sub-windows @ 48 kHz).
+        // Distinguishes genuine AAC/SDI digital-zero dropouts from natural musical pauses or scene cuts:
+        //  1. True digital silence: sample peak < -88 dBFS (|sample| < 4e-5) for 60..=500ms (>=3 AAC frames)
+        //  2. Abrupt hard drop from active program (> -42 dBFS) and abrupt recovery (> -42 dBFS)
+        //  3. Requires >=2 dropouts within 15s, OR a single severe >=120ms hard-cut inside loud program (> -32 dBFS)
+        const SUB_FRAMES: usize = (CANONICAL_SAMPLE_RATE as usize) / 100; // 480 frames = 10ms
+        const SUB_FLOATS: usize = SUB_FRAMES * (CANONICAL_CHANNELS as usize);
+        const DIGITAL_ZERO_PEAK: f32 = 0.00004; // -88 dBFS peak
+        let mut micro_dropout_fault = false;
+
+        for sub in interleaved.chunks(SUB_FLOATS) {
+            if sub.len() < 4 {
+                continue;
+            }
+            let sub_frames = sub.len() / 2;
+            let sub_ms = ((sub_frames as u64) * 1000 / u64::from(CANONICAL_SAMPLE_RATE)).max(1);
+            self.audio_elapsed_ms += sub_ms;
+
+            let mut peak_abs = 0.0f32;
+            let mut sum_sq = 0.0f64;
+            for pair in sub.chunks_exact(2) {
+                let l = pair[0];
+                let r = pair[1];
+                peak_abs = peak_abs.max(l.abs()).max(r.abs());
+                sum_sq += (l as f64) * (l as f64) + (r as f64) * (r as f64);
+            }
+            let sub_rms = (sum_sq / (sub_frames as f64 * 2.0)).sqrt();
+            let sub_dbfs = linear_to_dbfs(sub_rms);
+
+            if peak_abs < DIGITAL_ZERO_PEAK {
+                if self.micro_dropout_ms == 0 {
+                    self.micro_dropout_pre_dbfs = self.recent_active_dbfs;
+                }
+                self.micro_dropout_ms += sub_ms;
+            } else {
+                if (60..=500).contains(&self.micro_dropout_ms)
+                    && self.micro_dropout_pre_dbfs > -42.0
+                    && sub_dbfs > -42.0
+                {
+                    let now_ms = self.audio_elapsed_ms;
+                    while let Some(&ts) = self.recent_micro_dropouts_ms.front() {
+                        if now_ms.saturating_sub(ts) > 15_000 {
+                            self.recent_micro_dropouts_ms.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.recent_micro_dropouts_ms.push_back(now_ms);
+
+                    let severe_mid_program = self.micro_dropout_ms >= 120
+                        && self.micro_dropout_pre_dbfs > -32.0
+                        && sub_dbfs > -32.0;
+                    if self.recent_micro_dropouts_ms.len() >= 2 || severe_mid_program {
+                        micro_dropout_fault = true;
+                    }
+                }
+                self.micro_dropout_ms = 0;
+                // Smooth 50ms pre-drop active level so a natural fade-out decays below -42 dBFS
+                // before reaching digital zero, whereas a hard digital cut preserves the loud pre-level.
+                self.recent_active_dbfs = self.recent_active_dbfs * 0.7 + sub_dbfs * 0.3;
+            }
+        }
+        if micro_dropout_fault {
+            faults.push(FaultKind::AudioMicroSilence);
         }
 
         // Missing channel check: one side < -60 dBFS while other > -35 dBFS for 3s
@@ -789,6 +859,75 @@ mod tests {
         assert!(
             last_tp < -10.0,
             "Expected ~12 dB decay after 1s of quiet audio, got {last_tp}"
+        );
+    }
+
+    #[test]
+    fn test_micro_silence_ignores_natural_fade_pauses_and_catches_hard_digital_dropouts() {
+        let mut dsp = AudioDspAnalyzer::new(Platform::Youtube).expect("dsp init");
+        // 1. Active music (-18 dBFS) -> smooth 250ms fade-out -> 150ms silence -> smooth fade-in
+        //    (normal broadcast stinger / scene transition) must NOT trigger AudioMicroSilence.
+        let mut block = vec![0.0f32; 4800 * 2];
+        for b in 0..5 {
+            for i in 0..4800 {
+                let t = (b * 4800 + i) as f32 / 48_000.0;
+                let s = 0.15 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                block[i * 2] = s;
+                block[i * 2 + 1] = s;
+            }
+            let (_, faults) = dsp.process_f32_interleaved(&block, None);
+            assert!(!faults.contains(&FaultKind::AudioMicroSilence));
+        }
+        // 300ms smooth exponential fade-out down to silence
+        for b in 0..3 {
+            for i in 0..4800 {
+                let idx = b * 4800 + i;
+                let env = (1.0 - (idx as f32 / (3.0 * 4800.0))).powi(4);
+                let t = idx as f32 / 48_000.0;
+                let s = 0.15 * env * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                block[i * 2] = s;
+                block[i * 2 + 1] = s;
+            }
+            let (_, faults) = dsp.process_f32_interleaved(&block, None);
+            assert!(!faults.contains(&FaultKind::AudioMicroSilence));
+        }
+        // 150ms silence + smooth fade-in
+        let silence = vec![0.0f32; 4800 * 2];
+        let (_, f1) = dsp.process_f32_interleaved(&silence, None);
+        assert!(!f1.contains(&FaultKind::AudioMicroSilence));
+        for i in 0..4800 {
+            let env = (i as f32 / 4800.0).powi(3);
+            let s = 0.15 * env * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0)).sin();
+            block[i * 2] = s;
+            block[i * 2 + 1] = s;
+        }
+        let (_, f2) = dsp.process_f32_interleaved(&block, None);
+        assert!(
+            !f2.contains(&FaultKind::AudioMicroSilence),
+            "Natural faded scene-cut pause must not trigger AudioMicroSilence"
+        );
+
+        // 2. Real hard-edge digital dropout: loud active audio (-16 dBFS) -> instantaneous
+        //    150ms of exact digital zero -> instantaneous return to -16 dBFS MUST trigger!
+        let mut active = vec![0.0f32; 4800 * 2];
+        for i in 0..4800 {
+            let s = 0.2 * (2.0 * std::f32::consts::PI * 600.0 * (i as f32 / 48_000.0)).sin();
+            active[i * 2] = s;
+            active[i * 2 + 1] = s;
+        }
+        for _ in 0..5 {
+            dsp.process_f32_interleaved(&active, None);
+        }
+        // 200ms exact digital zero
+        let (_, f_zero1) = dsp.process_f32_interleaved(&silence, None);
+        let (_, f_zero2) = dsp.process_f32_interleaved(&silence, None);
+        assert!(!f_zero1.contains(&FaultKind::AudioMicroSilence));
+        assert!(!f_zero2.contains(&FaultKind::AudioMicroSilence));
+        // Abrupt return to loud active audio -> must fire AudioMicroSilence!
+        let (_, f_back) = dsp.process_f32_interleaved(&active, None);
+        assert!(
+            f_back.contains(&FaultKind::AudioMicroSilence),
+            "Abrupt 200ms digital-zero dropout mid-program must trigger AudioMicroSilence"
         );
     }
 }

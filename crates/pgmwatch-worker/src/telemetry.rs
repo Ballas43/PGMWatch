@@ -350,6 +350,7 @@ impl PtsDiscontinuityTracker {
     }
 }
 
+#[cfg(test)]
 pub fn detect_pts_jump(prev_pts_ms: Option<i64>, curr_pts_ms: i64) -> bool {
     let Some(prev) = prev_pts_ms else {
         return false;
