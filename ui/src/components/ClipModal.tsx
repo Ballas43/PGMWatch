@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Trash2, X } from "lucide-react";
 
 interface ClipModalProps {
@@ -10,6 +11,8 @@ interface ClipModalProps {
 
 export function ClipModal({ clipFilename, title, onClose, onDeleteClip }: ClipModalProps) {
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -17,13 +20,20 @@ export function ClipModal({ clipFilename, title, onClose, onDeleteClip }: ClipMo
     setConfirmDelete(false);
     setDeleting(false);
     if (!clipFilename) return;
-    closeBtnRef.current?.focus();
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [clipFilename, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (prevFocus && document.contains(prevFocus)) {
+        prevFocus.focus({ preventScroll: true });
+      }
+    };
+  }, [clipFilename]);
 
   const handleDelete = async () => {
     if (!clipFilename || !onDeleteClip) return;
@@ -47,12 +57,15 @@ export function ClipModal({ clipFilename, title, onClose, onDeleteClip }: ClipMo
 
   if (!clipFilename) return null;
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="clip-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div className="w-full max-w-2xl rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] p-4">
         <div className="mb-3 flex items-center justify-between gap-4">
@@ -102,6 +115,7 @@ export function ClipModal({ clipFilename, title, onClose, onDeleteClip }: ClipMo
           className="aspect-video w-full rounded-lg border border-[var(--border-hairline)] bg-black"
         />
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

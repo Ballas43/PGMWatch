@@ -35,6 +35,8 @@ export function ClipsIncidentsView({ snapshot, onAck, onRefresh }: ClipsIncident
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const handleCloseClip = useCallback(() => setSelectedClip(null), []);
+
   const loadClipStats = useCallback(async () => {
     try {
       const res = await fetch("/api/clips/stats");
@@ -478,7 +480,7 @@ export function ClipsIncidentsView({ snapshot, onAck, onRefresh }: ClipsIncident
       <ClipModal
         clipFilename={selectedClip?.clip_filename ?? null}
         title={selectedClip ? `${selectedClip.channel_name} — ${selectedClip.detail}` : ""}
-        onClose={() => setSelectedClip(null)}
+        onClose={handleCloseClip}
         onDeleteClip={handleDeleteSingleClip}
       />
     </div>
