@@ -131,8 +131,9 @@ impl SupervisorState {
         .await
         .unwrap_or((0, 0));
 
-        if let Err(err) = self.db.clear_resolved_incidents_now().await {
-            tracing::error!("Failed clearing resolved incidents: {err}");
+        let show_id = self.show.read().await.show_id.clone();
+        if let Err(err) = self.db.clear_resolved_incidents_now(&show_id).await {
+            tracing::error!("Failed clearing resolved incidents for show {show_id}: {err}");
         }
         let stats = self.clip_storage_stats().await;
         self.broadcast_snapshot().await;
