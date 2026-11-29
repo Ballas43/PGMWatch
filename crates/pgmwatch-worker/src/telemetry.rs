@@ -303,12 +303,59 @@ impl AvSyncTracker {
     }
 }
 
+/// Tracks per-track DTS/PTS discontinuities with HLS/DASH segment-boundary tolerance
+/// and sliding-window persistence so isolated CDN reloads or `AV_NOPTS_VALUE` packets
+/// never spam false `PTS_DRIFT` alerts while sustained encoder clock corruption still fires.
+#[derive(Default)]
+pub(crate) struct PtsDiscontinuityTracker {
+    prev_ts_ms: Option<i64>,
+    recent_jumps: VecDeque<(Instant, i64)>,
+}
+
+impl PtsDiscontinuityTracker {
+    /// Observe a packet's monotonic decoding timestamp (preferred) or presentation timestamp.
+    /// Returns `(splice_detected, alert_triggered)`:
+    /// - `splice_detected`: true on any discontinuity outside normal HLS/DASH bounds (resets A/V sync baseline).
+    /// - `alert_triggered`: true only when discontinuities repeat (>=3 in 20s, or >=2 severe rewinds < -5s in 20s).
+    pub(crate) fn observe(&mut self, ts_ms: Option<i64>, now: Instant) -> (bool, bool) {
+        let Some(curr) = ts_ms else {
+            return (false, false);
+        };
+        let Some(prev) = self.prev_ts_ms else {
+            self.prev_ts_ms = Some(curr);
+            return (false, false);
+        };
+        self.prev_ts_ms = Some(curr);
+
+        let delta = curr.saturating_sub(prev);
+        // Allow minor muxer/reorder jitter (-1s) and normal HLS/DASH 2s-6s segment skips (+10s).
+        if (-1_000..=10_000).contains(&delta) {
+            return (false, false);
+        }
+
+        let window = Duration::from_secs(20);
+        while let Some(&(t, _)) = self.recent_jumps.front() {
+            if now.saturating_duration_since(t) > window {
+                self.recent_jumps.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.recent_jumps.push_back((now, delta));
+
+        let total = self.recent_jumps.len();
+        let severe_rewinds = self.recent_jumps.iter().filter(|&&(_, d)| d < -5_000).count();
+        let alert = total >= 3 || severe_rewinds >= 2;
+        (true, alert)
+    }
+}
+
 pub fn detect_pts_jump(prev_pts_ms: Option<i64>, curr_pts_ms: i64) -> bool {
     let Some(prev) = prev_pts_ms else {
         return false;
     };
-    let delta = curr_pts_ms - prev;
-    !(-500..=3000).contains(&delta)
+    let delta = curr_pts_ms.saturating_sub(prev);
+    !(-1_000..=10_000).contains(&delta)
 }
 
 /// Pace local files (~250ms lead) and network HLS/DASH bursts (~1.5s lead) to wall clock.
@@ -352,8 +399,25 @@ mod tests {
     fn test_pts_drift_and_qp_proxy() {
         assert!(!detect_pts_jump(None, 1000));
         assert!(!detect_pts_jump(Some(1000), 1033));
-        assert!(detect_pts_jump(Some(5000), 4000));
-        assert!(detect_pts_jump(Some(1000), 5000));
+        // Normal 5s HLS segment jump must not trigger
+        assert!(!detect_pts_jump(Some(1000), 6000));
+        assert!(detect_pts_jump(Some(5000), 3000));
+        assert!(detect_pts_jump(Some(1000), 15000));
+
+        // Persistent tracker: AV_NOPTS_VALUE (None) and isolated CDN splice never alert;
+        // repeated discontinuities in 20s do alert.
+        let mut tracker = PtsDiscontinuityTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(tracker.observe(Some(10_000), t0), (false, false));
+        assert_eq!(tracker.observe(None, t0 + Duration::from_secs(1)), (false, false));
+        // 5s HLS segment skip -> completely normal
+        assert_eq!(tracker.observe(Some(15_000), t0 + Duration::from_secs(2)), (false, false));
+        // 1st 15s CDN jump -> splice resets sync calibration, no operator alert
+        assert_eq!(tracker.observe(Some(30_000), t0 + Duration::from_secs(3)), (true, false));
+        // 2nd 15s jump -> still below 3-in-20s persistence threshold
+        assert_eq!(tracker.observe(Some(45_000), t0 + Duration::from_secs(5)), (true, false));
+        // 3rd 15s jump within 20s -> real persistent discontinuity!
+        assert_eq!(tracker.observe(Some(60_000), t0 + Duration::from_secs(7)), (true, true));
 
         let qp_high = estimate_qp_from_bpp(8000.0, 1920, 1080, 60.0);
         let qp_low = estimate_qp_from_bpp(200.0, 1920, 1080, 60.0);

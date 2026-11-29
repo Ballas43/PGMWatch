@@ -4,7 +4,7 @@ use super::{
 };
 use crate::dsp::{CANONICAL_CHANNELS, CANONICAL_SAMPLE_RATE};
 use crate::ring_buffer::CompressedPacket;
-use crate::telemetry::{detect_pts_jump, pace_demux_to_realtime};
+use crate::telemetry::pace_demux_to_realtime;
 use ffmpeg_sys_next as ff;
 use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
@@ -383,8 +383,12 @@ pub(super) fn run_demux_loop(
             let tb = (*st).time_base;
             let raw_pts_ms = ts_to_ms((*pkt_guard.0).pts, tb)
                 .or_else(|| ts_to_ms((*pkt_guard.0).dts, tb));
+            let raw_dts_ms = ts_to_ms((*pkt_guard.0).dts, tb);
             let pts_ms = raw_pts_ms.unwrap_or(0);
-            let dts_ms = ts_to_ms((*pkt_guard.0).dts, tb).unwrap_or(pts_ms);
+            let dts_ms = raw_dts_ms.unwrap_or(pts_ms);
+            // Prefer strictly monotonic DTS for discontinuity checks so B-frame reordering
+            // and `AV_NOPTS_VALUE` packets never trigger false PTS Discontinuity alerts.
+            let track_ts_ms = raw_dts_ms.or(raw_pts_ms);
             let dur_ms = ts_to_ms((*pkt_guard.0).duration, tb).unwrap_or(0).max(0);
             let is_video_pkt = stream_idx == video_idx;
             let is_audio_pkt = stream_idx == audio_idx;
@@ -451,11 +455,13 @@ pub(super) fn run_demux_loop(
 
             if is_audio_pkt && !actx_guard.0.is_null() {
                 if let Ok(mut tel) = shared.telemetry.lock() {
-                    if detect_pts_jump(tel.prev_stream_audio_pts_ms, pts_ms) {
-                        tel.pts_drift_pending = true;
+                    let (splice, alert) = tel.audio_pts_tracker.observe(track_ts_ms, Instant::now());
+                    if splice {
                         tel.av_sync_tracker.reset_calibration();
                     }
-                    tel.prev_stream_audio_pts_ms = Some(pts_ms);
+                    if alert {
+                        tel.pts_drift_pending = true;
+                    }
                 }
 
                 let send_rc = ff::avcodec_send_packet(actx_guard.0, pkt_guard.0);
@@ -563,11 +569,13 @@ pub(super) fn run_demux_loop(
                 }
             } else if is_video_pkt && !vctx_guard.0.is_null() {
                 if let Ok(mut tel) = shared.telemetry.lock() {
-                    if detect_pts_jump(tel.prev_stream_video_pts_ms, pts_ms) {
-                        tel.pts_drift_pending = true;
+                    let (splice, alert) = tel.video_pts_tracker.observe(track_ts_ms, Instant::now());
+                    if splice {
                         tel.av_sync_tracker.reset_calibration();
                     }
-                    tel.prev_stream_video_pts_ms = Some(pts_ms);
+                    if alert {
+                        tel.pts_drift_pending = true;
+                    }
                 }
 
                 let t0 = Instant::now();
