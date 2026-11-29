@@ -209,6 +209,7 @@ export interface DashboardSnapshot {
   combined_pcv: number;
   hours_watched: number;
   active_pfl_channel_id: string | null;
+  local_wan_degraded?: boolean;
   server_time: string;
 }
 

@@ -145,10 +145,18 @@ pub(super) fn run_demux_loop(
             let is_http = lower_url.starts_with("http://") || lower_url.starts_with("https://");
             let is_manifest = lower_url.contains(".m3u8") || lower_url.contains(".mpd");
             ff::av_dict_set(&mut opts, c"rw_timeout".as_ptr(), c"10000000".as_ptr(), 0);
-            if is_http && !is_manifest {
+            if is_http {
                 ff::av_dict_set(&mut opts, c"reconnect".as_ptr(), c"1".as_ptr(), 0);
-                ff::av_dict_set(&mut opts, c"reconnect_streamed".as_ptr(), c"1".as_ptr(), 0);
-                ff::av_dict_set(&mut opts, c"reconnect_delay_max".as_ptr(), c"5".as_ptr(), 0);
+                ff::av_dict_set(&mut opts, c"reconnect_on_network_error".as_ptr(), c"1".as_ptr(), 0);
+                ff::av_dict_set(&mut opts, c"reconnect_delay_max".as_ptr(), c"4".as_ptr(), 0);
+                if is_manifest {
+                    // Reuse TLS/TCP sockets across HLS/DASH segments & tolerate transient local ISP blips.
+                    ff::av_dict_set(&mut opts, c"http_persistent".as_ptr(), c"1".as_ptr(), 0);
+                    ff::av_dict_set(&mut opts, c"http_multiple".as_ptr(), c"1".as_ptr(), 0);
+                    ff::av_dict_set(&mut opts, c"max_reload".as_ptr(), c"5".as_ptr(), 0);
+                } else {
+                    ff::av_dict_set(&mut opts, c"reconnect_streamed".as_ptr(), c"1".as_ptr(), 0);
+                }
             }
             if !lower_url.starts_with("srt://")
                 && let Some(ip) = media_opts

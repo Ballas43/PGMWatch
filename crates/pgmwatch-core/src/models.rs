@@ -482,6 +482,8 @@ pub struct DashboardSnapshot {
     pub combined_pcv: i64,
     pub hours_watched: f64,
     pub active_pfl_channel_id: Option<String>,
+    #[serde(default)]
+    pub local_wan_degraded: bool,
     pub server_time: DateTime<Utc>,
 }
 

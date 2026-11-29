@@ -249,6 +249,15 @@ function MonitorConsole({ theme, onChangeTheme, onServerStopped }: MonitorConsol
 
         <main id="main-content" className="flex-1 overflow-y-auto p-2 sm:p-3">
           <div className="w-full">
+            {snapshot?.local_wan_degraded && (
+              <div
+                role="alert"
+                className="mb-3 rounded-lg border border-[var(--warning)]/50 bg-[var(--warning-soft)] px-4 py-2 text-xs text-[var(--warning-text)]"
+              >
+                <strong>Local Internet Degraded:</strong> Multiple platforms stalled simultaneously (&gt;50% of active feeds). Per-channel stall incidents are paused until your connection recovers.
+              </div>
+            )}
+
             {error && (
               <div
                 role="alert"
