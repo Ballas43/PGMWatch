@@ -65,6 +65,7 @@ pub(crate) async fn post_show_schedule(
     };
     st.persist_show_preset(&updated).await;
     st.recompute_live_accounting_totals().await;
+    st.stats_notify.notify_one();
     st.broadcast_snapshot().await;
     Json(st.snapshot().await).into_response()
 }

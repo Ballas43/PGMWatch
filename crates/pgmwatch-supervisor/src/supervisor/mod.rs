@@ -442,6 +442,24 @@ pub(crate) fn compute_local_wan_degraded(channels: &HashMap<String, ManagedChann
     monitored >= 4 && stalled * 2 > monitored && stalled_platforms.len() >= 2
 }
 
+/// Tail grace after `scheduled_end_at + broadcast_delay_secs` so the final 1-minute bucket
+/// is captured cleanly before auto-stopping channel workers, alerts, and stats polling.
+pub(crate) const BROADCAST_END_GRACE_SECS: i64 = 30;
+
+/// Returns `true` once wall-clock `now` has passed `scheduled_end_at + channel delay + grace`.
+pub(crate) fn is_channel_past_broadcast_end(
+    scheduled_end_at: Option<chrono::DateTime<Utc>>,
+    broadcast_delay_secs: u32,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let Some(end_at) = scheduled_end_at else {
+        return false;
+    };
+    let cutoff = end_at
+        + chrono::Duration::seconds(i64::from(broadcast_delay_secs) + BROADCAST_END_GRACE_SECS);
+    now >= cutoff
+}
+
 pub(super) fn new_managed_channel(config: ChannelConfig) -> ManagedChannel {
     let tracker = if config.enabled {
         ChannelAlertTracker::new_connecting()

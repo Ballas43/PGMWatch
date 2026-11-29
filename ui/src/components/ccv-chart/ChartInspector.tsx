@@ -1,7 +1,8 @@
-import { Pin } from "lucide-react";
+import { useState } from "react";
+import { Check, Copy, Pin, X } from "lucide-react";
 import { GridPoint } from "../../types";
 import { formatLocalHm } from "../../utils/time";
-import { ChartSeries, MatchBand } from "./chartUtils";
+import { ChartSeries, MatchBand, RangeSummary } from "./chartUtils";
 
 interface ChartInspectorProps {
   activePoint: GridPoint;
@@ -110,6 +111,121 @@ export function ChartInspector({
       {zeroRowCount > 0 && nonZeroRows.length > 0 && (
         <div className="mt-1.5 text-[10.5px] text-[var(--text-muted)]">
           + {zeroRowCount} {zeroRowCount === 1 ? "stream" : "streams"} at 0 viewers
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface RangeInspectorProps {
+  summary: RangeSummary;
+  hiddenIds: Record<string, boolean>;
+  onClear: () => void;
+}
+
+export function RangeInspector({ summary, hiddenIds, onClear }: RangeInspectorProps) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    const lines = [
+      `Period: ${formatLocalHm(summary.startUtc)} – ${formatLocalHm(summary.endUtc)} (${summary.minutes} min)`,
+      `Peak CCV: ${summary.peakCcv.toLocaleString()} (${formatLocalHm(summary.peakUtc)})`,
+      `Avg CCV: ${summary.avgCcv.toLocaleString()}`,
+      `Hours Watched: ${summary.hoursWatched.toFixed(1)}`,
+      ...summary.seriesStats.map(
+        (s) =>
+          `  - ${s.label}: Peak ${s.peak.toLocaleString()} | Avg ${s.avg.toLocaleString()} | HW ${s.hoursWatched.toFixed(1)}`
+      ),
+    ];
+    void navigator.clipboard?.writeText(lines.join("\n"));
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="rounded-lg border border-[var(--accent)]/40 bg-[var(--bg-raised)] px-3.5 py-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)]/70 pb-2 font-mono-tabular">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded border border-[var(--accent)]/40 bg-[var(--accent-soft)]/70 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-text)]">
+            Selected Period
+          </span>
+          <span className="font-semibold text-[var(--text-primary)]">
+            {formatLocalHm(summary.startUtc)} – {formatLocalHm(summary.endUtc)}
+          </span>
+          <span className="text-[var(--text-muted)]">({summary.minutes} min)</span>
+        </div>
+        <div className="flex items-center gap-1.5 text-[11px]">
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2 py-0.5 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+          >
+            {copied ? <Check size={11} strokeWidth={2} /> : <Copy size={11} strokeWidth={1.75} />}
+            <span>{copied ? "Copied" : "Copy"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClear}
+            className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2 py-0.5 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+          >
+            <X size={11} strokeWidth={2} />
+            <span>Clear</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-2.5 grid grid-cols-3 gap-2 font-mono-tabular">
+        <div className="rounded-md border border-[var(--border-hairline)]/70 bg-[var(--bg-card)] px-2.5 py-1.5">
+          <div className="text-[10px] text-[var(--text-muted)]">Peak CCV</div>
+          <div className="text-sm font-semibold text-[var(--text-primary)]">
+            {summary.peakCcv.toLocaleString()}
+          </div>
+          <div className="text-[10px] text-[var(--text-muted)]">
+            at {formatLocalHm(summary.peakUtc)}
+          </div>
+        </div>
+        <div className="rounded-md border border-[var(--border-hairline)]/70 bg-[var(--bg-card)] px-2.5 py-1.5">
+          <div className="text-[10px] text-[var(--text-muted)]">Average CCV</div>
+          <div className="text-sm font-semibold text-[var(--text-primary)]">
+            {summary.avgCcv.toLocaleString()}
+          </div>
+          <div className="text-[10px] text-[var(--text-muted)]">
+            {summary.minutes} intervals
+          </div>
+        </div>
+        <div className="rounded-md border border-[var(--border-hairline)]/70 bg-[var(--bg-card)] px-2.5 py-1.5">
+          <div className="text-[10px] text-[var(--text-muted)]">Hours Watched</div>
+          <div className="text-sm font-semibold text-[var(--text-primary)]">
+            {summary.hoursWatched.toFixed(1)}
+          </div>
+          <div className="text-[10px] text-[var(--text-muted)]">viewer-hours</div>
+        </div>
+      </div>
+
+      {summary.seriesStats.length > 0 && (
+        <div className="mt-2.5 grid grid-cols-1 gap-x-4 gap-y-1.5 border-t border-[var(--border-hairline)]/50 pt-2 font-mono-tabular sm:grid-cols-2 xl:grid-cols-3">
+          {summary.seriesStats.map((row) => (
+            <div
+              key={row.id}
+              className={`flex items-center justify-between gap-2 text-[11px] ${
+                hiddenIds[row.id] ? "opacity-45" : ""
+              }`}
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span
+                  className="inline-block h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: row.color }}
+                />
+                <span className="truncate font-sans text-[var(--text-secondary)]">{row.label}</span>
+              </span>
+              <span className="shrink-0 text-[var(--text-primary)]">
+                {row.peak.toLocaleString()}
+                <span className="ml-1 text-[10px] text-[var(--text-muted)]">
+                  avg {row.avg.toLocaleString()} · {row.hoursWatched.toFixed(1)}h
+                </span>
+              </span>
+            </div>
+          ))}
         </div>
       )}
     </div>

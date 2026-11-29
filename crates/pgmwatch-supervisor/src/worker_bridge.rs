@@ -213,6 +213,20 @@ impl SupervisorState {
         Box::pin(async move {
             self.stop_worker(&ch.id).await;
 
+            let sched_end = self.show.read().await.scheduled_end_at;
+            if crate::supervisor::is_channel_past_broadcast_end(
+                sched_end,
+                ch.broadcast_delay_secs,
+                Utc::now(),
+            ) {
+                let mut map = self.channels.write().await;
+                if let Some(m) = map.get_mut(&ch.id) {
+                    m.tracker
+                        .set_external_state(AlertState::Offline, "Broadcast window ended");
+                }
+                return;
+            }
+
             {
                 let mut map = self.channels.write().await;
                 if let Some(m) = map.get_mut(&ch.id) {
@@ -798,6 +812,14 @@ impl SupervisorState {
                         .map(|m| (m.config.group_id.clone(), m.config.broadcast_delay_secs))
                         .unwrap_or_else(|| ("default".into(), 0))
                 };
+                let sched_end = self.show.read().await.scheduled_end_at;
+                if crate::supervisor::is_channel_past_broadcast_end(
+                    sched_end,
+                    delay_secs_for_ch,
+                    timestamp,
+                ) {
+                    return;
+                }
                 let interm = self
                     .effective_intermission_for(&group_id_for_ch, delay_secs_for_ch, timestamp)
                     .await;

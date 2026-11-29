@@ -158,7 +158,26 @@ impl SupervisorState {
                     let mut map = offline_state.channels.write().await;
                     let mut out = Vec::new();
                     for m in map.values_mut() {
-                        if !m.config.enabled || active_worker_ids.contains(&m.config.id) {
+                        if !m.config.enabled {
+                            continue;
+                        }
+                        if crate::supervisor::is_channel_past_broadcast_end(
+                            sched_end,
+                            m.config.broadcast_delay_secs,
+                            now_utc,
+                        ) {
+                            if m.tracker.state != AlertState::Offline
+                                || m.tracker.status_reason.as_deref()
+                                    != Some("Broadcast window ended")
+                            {
+                                m.tracker.set_external_state(
+                                    AlertState::Offline,
+                                    "Broadcast window ended",
+                                );
+                            }
+                            continue;
+                        }
+                        if active_worker_ids.contains(&m.config.id) {
                             continue;
                         }
                         let stuck_reacquiring = m.tracker.state == AlertState::Reacquiring
@@ -293,6 +312,81 @@ impl SupervisorState {
     }
 
     async fn run_governor_tick(self: &Arc<Self>) {
+        // Auto-stop workers whose broadcast end window (+ per-channel delay + grace) has passed,
+        // suppressing post-show errors and freeing GPU/WAN immediately.
+        let sched_end = self.show.read().await.scheduled_end_at;
+        if sched_end.is_some() {
+            let now = Utc::now();
+            let active_ids: std::collections::HashSet<String> = {
+                let workers = self.workers.lock().await;
+                workers.keys().cloned().collect()
+            };
+            let mut to_stop = Vec::new();
+            let mut resolve_ids = Vec::new();
+            {
+                let mut map = self.channels.write().await;
+                for m in map.values_mut() {
+                    if !m.config.enabled {
+                        continue;
+                    }
+                    if crate::supervisor::is_channel_past_broadcast_end(
+                        sched_end,
+                        m.config.broadcast_delay_secs,
+                        now,
+                    ) {
+                        if active_ids.contains(&m.config.id) {
+                            to_stop.push(m.config.id.clone());
+                        }
+                        if let Some(inc_id) = m.active_incident_id.take() {
+                            resolve_ids.push(inc_id);
+                        }
+                        if m.tracker.state != AlertState::Offline
+                            || m.tracker.status_reason.as_deref() != Some("Broadcast window ended")
+                        {
+                            m.tracker.set_external_state(
+                                AlertState::Offline,
+                                "Broadcast window ended",
+                            );
+                        }
+                    }
+                }
+            }
+            for id in &to_stop {
+                tracing::info!(channel_id = %id, "Broadcast end window reached (with delay); auto-stopping worker");
+                self.stop_worker(id).await;
+            }
+            if !resolve_ids.is_empty() {
+                let show_id = self.show.read().await.show_id.clone();
+                let resolved_list: Vec<_> = {
+                    let mut incidents = self.incidents.write().await;
+                    let mut out = Vec::new();
+                    for inc_id in &resolve_ids {
+                        if let Some(inc) = incidents.iter_mut().find(|i| &i.id == inc_id)
+                            && inc.resolved_at.is_none()
+                        {
+                            inc.resolved_at = Some(now);
+                            inc.acknowledged = true;
+                            inc.duration_secs =
+                                (now - inc.started_at).num_milliseconds() as f64 / 1000.0;
+                            out.push(inc.clone());
+                        }
+                    }
+                    out
+                };
+                for inc in resolved_list {
+                    self.db
+                        .enqueue(DbCommand::UpsertIncident {
+                            show_id: show_id.clone(),
+                            incident: inc,
+                        })
+                        .await;
+                }
+            }
+            if !to_stop.is_empty() {
+                self.broadcast_snapshot().await;
+            }
+        }
+
         let active_worker_ids: std::collections::HashSet<String> = {
             let workers = self.workers.lock().await;
             workers.keys().cloned().collect()
@@ -571,15 +665,29 @@ impl SupervisorState {
     }
 
     async fn run_stats_tick(&self, client: &reqwest::Client, tick: u64, force_refresh: bool) {
-        let tick_show_id = self.show.read().await.show_id.clone();
+        let (tick_show_id, sched_end) = {
+            let s = self.show.read().await;
+            (s.show_id.clone(), s.scheduled_end_at)
+        };
+        let now_utc = Utc::now();
         let configs: Vec<ChannelConfig> = self
             .channels
             .read()
             .await
             .values()
-            .filter(|m| m.config.enabled)
+            .filter(|m| {
+                m.config.enabled
+                    && !crate::supervisor::is_channel_past_broadcast_end(
+                        sched_end,
+                        m.config.broadcast_delay_secs,
+                        now_utc,
+                    )
+            })
             .map(|m| m.config.clone())
             .collect();
+        if configs.is_empty() {
+            return;
+        }
         let tt_cache = self.tiktok_cache.read().await.clone();
         let chat_rates = self.chat_rates.read().await.clone();
         let twitch_gifts = self.twitch_gifts.read().await.clone();
