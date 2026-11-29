@@ -806,6 +806,7 @@ impl SupervisorState {
                 let mut escalate_inc_id: Option<String> = None;
                 {
                     let mut map = self.channels.write().await;
+                    let wan_degraded = crate::supervisor::compute_local_wan_degraded(&map);
                     if let Some(m) = map.get_mut(&channel_id) {
                         m.audio = audio.clone();
                         m.video = video;
@@ -826,25 +827,36 @@ impl SupervisorState {
                             interm,
                             &alerts_cfg,
                         );
-                        clip_fault = tr.clip_trigger_fault;
+                        let is_transport_only = |f: FaultKind| {
+                            matches!(f, FaultKind::StreamStall | FaultKind::CdnStarvation)
+                        };
+                        let suppress_wan_clip = wan_degraded
+                            && tr.clip_trigger_fault.is_some_and(is_transport_only);
+                        clip_fault = if suppress_wan_clip {
+                            None
+                        } else {
+                            tr.clip_trigger_fault
+                        };
 
                         if let Some(fault) = tr.opened_incident_fault {
-                            let id = Uuid::new_v4().to_string();
-                            m.active_incident_id = Some(id.clone());
-                            new_incident = Some(IncidentRecord {
-                                id,
-                                channel_id: m.config.id.clone(),
-                                channel_name: m.config.name.clone(),
-                                group_id: m.config.group_id.clone(),
-                                fault,
-                                severity: tr.new_state,
-                                started_at: timestamp,
-                                resolved_at: None,
-                                duration_secs: 0.0,
-                                clip_filename: None,
-                                acknowledged: false,
-                                detail: fault.label().to_string(),
-                            });
+                            if !(wan_degraded && is_transport_only(fault)) {
+                                let id = Uuid::new_v4().to_string();
+                                m.active_incident_id = Some(id.clone());
+                                new_incident = Some(IncidentRecord {
+                                    id,
+                                    channel_id: m.config.id.clone(),
+                                    channel_name: m.config.name.clone(),
+                                    group_id: m.config.group_id.clone(),
+                                    fault,
+                                    severity: tr.new_state,
+                                    started_at: timestamp,
+                                    resolved_at: None,
+                                    duration_secs: 0.0,
+                                    clip_filename: None,
+                                    acknowledged: false,
+                                    detail: fault.label().to_string(),
+                                });
+                            }
                         } else if tr.resolved_incident {
                             resolve_inc_id = m.active_incident_id.take();
                         } else if matches!(tr.new_state, AlertState::Critical)

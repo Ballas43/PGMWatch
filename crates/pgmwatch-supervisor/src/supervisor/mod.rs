@@ -8,8 +8,8 @@ use chrono::Utc;
 use pgmwatch_core::config::{default_show_preset, resolve_channel_lufs_spec, PgmWatchConfig};
 use pgmwatch_core::db::DbHandle;
 use pgmwatch_core::models::{
-    AudioTelemetry, ChannelConfig, ChannelRuntimeSnapshot, DashboardSnapshot,
-    FeedTier, GovernorTelemetry, GridSample, IncidentRecord, ManualOverride,
+    AlertState, AudioTelemetry, ChannelConfig, ChannelRuntimeSnapshot, DashboardSnapshot,
+    FaultKind, FeedTier, GovernorTelemetry, GridSample, IncidentRecord, ManualOverride,
     MatchMarker, MetricStatus, Platform, ShowPreset, TriStateMetric, VideoTelemetry,
 };
 use pgmwatch_core::state_machine::ChannelAlertTracker;
@@ -348,6 +348,10 @@ impl SupervisorState {
         } else {
             stored_pcv
         };
+        let local_wan_degraded = {
+            let map = self.channels.read().await;
+            compute_local_wan_degraded(&map)
+        };
         let hours_watched = *self.hours_watched.read().await;
 
         DashboardSnapshot {
@@ -362,6 +366,7 @@ impl SupervisorState {
             combined_pcv: pcv,
             hours_watched,
             active_pfl_channel_id,
+            local_wan_degraded,
             server_time: Utc::now(),
         }
     }
@@ -406,6 +411,35 @@ impl SupervisorState {
             self.stop_worker(&id).await;
         }
     }
+}
+
+/// Detects when the monitoring host's own internet connection is degraded/down:
+/// more than 50% of active non-offline feeds across >=2 distinct platforms are simultaneously
+/// stalled or reacquiring. Single-platform outages (e.g. only Facebook down) return false.
+pub(crate) fn compute_local_wan_degraded(channels: &HashMap<String, ManagedChannel>) -> bool {
+    let mut monitored = 0usize;
+    let mut stalled = 0usize;
+    let mut stalled_platforms: std::collections::HashSet<Platform> =
+        std::collections::HashSet::new();
+
+    for m in channels.values() {
+        if !m.config.enabled || m.config.url.trim().starts_with("sim://") {
+            continue;
+        }
+        if matches!(m.tracker.state, AlertState::Offline | AlertState::LoginGated) {
+            continue;
+        }
+        monitored += 1;
+        let is_transport_stalled = m.tracker.active_faults.iter().any(|f| {
+            matches!(f, FaultKind::StreamStall | FaultKind::CdnStarvation)
+        }) || matches!(m.tracker.state, AlertState::Reacquiring);
+        if is_transport_stalled {
+            stalled += 1;
+            stalled_platforms.insert(m.config.platform);
+        }
+    }
+
+    monitored >= 4 && stalled * 2 > monitored && stalled_platforms.len() >= 2
 }
 
 pub(super) fn new_managed_channel(config: ChannelConfig) -> ManagedChannel {
