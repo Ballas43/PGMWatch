@@ -166,14 +166,17 @@ impl SupervisorState {
         let _ = db.set_active_show_id_now(&show.show_id).await;
         write_preset_json(&presets_dir, &show);
 
-        let matches = db.load_matches().await.unwrap_or_default();
+        let matches = db.load_matches(&show.show_id).await.unwrap_or_default();
         let active_match = matches.iter().find(|m| m.ended_at.is_none()).cloned();
-        let overrides = db.load_overrides().await.unwrap_or_default();
+        let overrides = db.load_overrides(&show.show_id).await.unwrap_or_default();
         if let Err(err) = db.close_stale_open_incidents_now().await {
             tracing::warn!("Failed closing stale incidents on startup: {err}");
         }
         let incidents = db.load_incidents().await.unwrap_or_default();
-        let initial_grid_samples = db.load_grid_samples(None).await.unwrap_or_default();
+        let initial_grid_samples = db
+            .load_grid_samples(&show.show_id, None)
+            .await
+            .unwrap_or_default();
         let mut grid_cache = HashMap::with_capacity(initial_grid_samples.len());
         for s in initial_grid_samples {
             grid_cache.insert((s.bucket_utc, s.channel_id.clone()), s);

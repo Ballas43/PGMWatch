@@ -15,11 +15,17 @@ use tokio::sync::{mpsc, Notify};
 
 #[derive(Debug, Clone)]
 pub enum DbCommand {
-    UpsertGridSample(GridSample),
+    UpsertGridSample {
+        show_id: String,
+        sample: GridSample,
+    },
     UpsertIncident(IncidentRecord),
     AcknowledgeIncident(String),
     UpsertMatch(MatchMarker),
-    UpsertOverride(ManualOverride),
+    UpsertOverride {
+        show_id: String,
+        override_item: ManualOverride,
+    },
     SetGlobalIntermission(bool),
     SetGroupIntermission { group_id: String, active: bool },
     Flush(Arc<Notify>),
@@ -76,20 +82,26 @@ impl DbHandle {
         }
     }
 
-    pub async fn load_grid_samples(&self, show_start: Option<DateTime<Utc>>) -> anyhow::Result<Vec<GridSample>> {
+    pub async fn load_grid_samples(
+        &self,
+        show_id: &str,
+        show_start: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<Vec<GridSample>> {
         let rows = if let Some(since) = show_start {
             sqlx::query(
                 "SELECT bucket_utc, channel_id, group_id, platform, ccv, ccv_status, source, views, likes, chat_msgs, shares, gifts, coverage_pct, extras_json
-                 FROM grid_samples WHERE bucket_utc >= ?1 ORDER BY bucket_utc ASC",
+                 FROM grid_samples WHERE show_id = ?1 AND bucket_utc >= ?2 ORDER BY bucket_utc ASC",
             )
+            .bind(show_id)
             .bind(since.to_rfc3339())
             .fetch_all(&self.pool)
             .await?
         } else {
             sqlx::query(
                 "SELECT bucket_utc, channel_id, group_id, platform, ccv, ccv_status, source, views, likes, chat_msgs, shares, gifts, coverage_pct, extras_json
-                 FROM grid_samples ORDER BY bucket_utc ASC",
+                 FROM grid_samples WHERE show_id = ?1 ORDER BY bucket_utc ASC",
             )
+            .bind(show_id)
             .fetch_all(&self.pool)
             .await?
         };
@@ -181,10 +193,11 @@ impl DbHandle {
         Ok(list)
     }
 
-    pub async fn load_matches(&self) -> anyhow::Result<Vec<MatchMarker>> {
+    pub async fn load_matches(&self, show_id: &str) -> anyhow::Result<Vec<MatchMarker>> {
         let rows = sqlx::query(
-            "SELECT id, show_id, label, started_at, ended_at FROM matches ORDER BY started_at ASC",
+            "SELECT id, show_id, label, started_at, ended_at FROM matches WHERE show_id = ?1 ORDER BY started_at ASC",
         )
+        .bind(show_id)
         .fetch_all(&self.pool)
         .await?;
 
@@ -209,10 +222,12 @@ impl DbHandle {
         Ok(matches)
     }
 
-    pub async fn load_overrides(&self) -> anyhow::Result<Vec<ManualOverride>> {
+    pub async fn load_overrides(&self, show_id: &str) -> anyhow::Result<Vec<ManualOverride>> {
         let rows = sqlx::query(
-            "SELECT id, channel_id, metric_name, bucket_utc, value, operator_note, updated_at FROM manual_overrides ORDER BY updated_at DESC",
+            "SELECT id, channel_id, metric_name, bucket_utc, value, operator_note, updated_at
+             FROM manual_overrides WHERE show_id = ?1 ORDER BY updated_at DESC",
         )
+        .bind(show_id)
         .fetch_all(&self.pool)
         .await?;
 
@@ -255,12 +270,21 @@ impl DbHandle {
         Ok(())
     }
 
-    pub async fn reset_accounting_now(&self) -> anyhow::Result<()> {
+    pub async fn reset_accounting_now(&self, show_id: &str) -> anyhow::Result<()> {
         self.flush_pending().await;
         let mut tx = self.pool.begin().await?;
-        sqlx::query("DELETE FROM grid_samples").execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM matches").execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM manual_overrides").execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM grid_samples WHERE show_id = ?1")
+            .bind(show_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM matches WHERE show_id = ?1")
+            .bind(show_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM manual_overrides WHERE show_id = ?1")
+            .bind(show_id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -375,10 +399,27 @@ impl DbHandle {
     }
 
     pub async fn delete_show_now(&self, show_id: &str) -> anyhow::Result<bool> {
+        self.flush_pending().await;
+        let mut tx = self.pool.begin().await?;
         let res = sqlx::query("DELETE FROM shows WHERE show_id = ?1")
             .bind(show_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        if res.rows_affected() > 0 {
+            sqlx::query("DELETE FROM grid_samples WHERE show_id = ?1")
+                .bind(show_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM matches WHERE show_id = ?1")
+                .bind(show_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM manual_overrides WHERE show_id = ?1")
+                .bind(show_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -431,6 +472,7 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
         );
 
         CREATE TABLE IF NOT EXISTS grid_samples (
+            show_id TEXT NOT NULL DEFAULT '',
             bucket_utc TEXT NOT NULL,
             channel_id TEXT NOT NULL,
             group_id TEXT NOT NULL,
@@ -445,7 +487,7 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
             gifts INTEGER,
             coverage_pct REAL NOT NULL,
             extras_json TEXT NOT NULL,
-            PRIMARY KEY (bucket_utc, channel_id)
+            PRIMARY KEY (show_id, bucket_utc, channel_id)
         );
 
         CREATE INDEX IF NOT EXISTS idx_grid_samples_channel ON grid_samples (channel_id, bucket_utc);
@@ -475,8 +517,11 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
             ended_at TEXT
         );
 
+        CREATE INDEX IF NOT EXISTS idx_matches_show ON matches (show_id, started_at);
+
         CREATE TABLE IF NOT EXISTS manual_overrides (
             id TEXT PRIMARY KEY,
+            show_id TEXT NOT NULL DEFAULT '',
             channel_id TEXT NOT NULL,
             metric_name TEXT NOT NULL,
             bucket_utc TEXT,
@@ -493,6 +538,96 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+
+    // Migrate legacy databases that lacked `show_id` on `grid_samples` or `manual_overrides`.
+    let default_show_id: String = if let Some(row) =
+        sqlx::query("SELECT value FROM app_state WHERE key = 'active_show_id' LIMIT 1")
+            .fetch_optional(pool)
+            .await?
+    {
+        row.try_get("value").unwrap_or_default()
+    } else if let Some(row) =
+        sqlx::query("SELECT show_id FROM shows ORDER BY updated_at DESC LIMIT 1")
+            .fetch_optional(pool)
+            .await?
+    {
+        row.try_get("show_id").unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let gs_cols = sqlx::query("PRAGMA table_info(grid_samples)")
+        .fetch_all(pool)
+        .await?;
+    let gs_has_show_id = gs_cols
+        .iter()
+        .any(|r| r.try_get::<String, _>("name").is_ok_and(|n| n == "show_id"));
+    if !gs_has_show_id {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            r#"
+            CREATE TABLE grid_samples_v2 (
+                show_id TEXT NOT NULL DEFAULT '',
+                bucket_utc TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                group_id TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                ccv INTEGER,
+                ccv_status TEXT NOT NULL,
+                source TEXT NOT NULL,
+                views INTEGER,
+                likes INTEGER,
+                chat_msgs INTEGER,
+                shares INTEGER,
+                gifts INTEGER,
+                coverage_pct REAL NOT NULL,
+                extras_json TEXT NOT NULL,
+                PRIMARY KEY (show_id, bucket_utc, channel_id)
+            )
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO grid_samples_v2 (show_id, bucket_utc, channel_id, group_id, platform, ccv, ccv_status, source, views, likes, chat_msgs, shares, gifts, coverage_pct, extras_json)
+             SELECT ?1, bucket_utc, channel_id, group_id, platform, ccv, ccv_status, source, views, likes, chat_msgs, shares, gifts, coverage_pct, extras_json
+             FROM grid_samples",
+        )
+        .bind(&default_show_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DROP TABLE grid_samples").execute(&mut *tx).await?;
+        sqlx::query("ALTER TABLE grid_samples_v2 RENAME TO grid_samples")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_grid_samples_channel ON grid_samples (channel_id, bucket_utc)")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+
+    let ov_cols = sqlx::query("PRAGMA table_info(manual_overrides)")
+        .fetch_all(pool)
+        .await?;
+    let ov_has_show_id = ov_cols
+        .iter()
+        .any(|r| r.try_get::<String, _>("name").is_ok_and(|n| n == "show_id"));
+    if !ov_has_show_id {
+        sqlx::query("ALTER TABLE manual_overrides ADD COLUMN show_id TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE manual_overrides SET show_id = ?1 WHERE show_id = ''")
+            .bind(&default_show_id)
+            .execute(pool)
+            .await?;
+    }
+
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_grid_samples_show_bucket ON grid_samples (show_id, bucket_utc)")
+        .execute(pool)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_overrides_show ON manual_overrides (show_id, updated_at DESC)")
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -588,20 +723,21 @@ async fn flush_batch(pool: &SqlitePool, pending: &mut Vec<DbCommand>) {
 
 async fn apply_command(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, cmd: &DbCommand) -> anyhow::Result<()> {
     match cmd {
-        DbCommand::UpsertGridSample(s) => {
+        DbCommand::UpsertGridSample { show_id, sample: s } => {
             let platform_str = serde_json::to_string(&s.platform)?.trim_matches('"').to_string();
             let status_str = serde_json::to_string(&s.ccv_status)?.trim_matches('"').to_string();
             let source_str = serde_json::to_string(&s.source)?.trim_matches('"').to_string();
             let extras = serde_json::to_string(&s.extras_json)?;
             sqlx::query(
-                "INSERT INTO grid_samples (bucket_utc, channel_id, group_id, platform, ccv, ccv_status, source, views, likes, chat_msgs, shares, gifts, coverage_pct, extras_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                 ON CONFLICT(bucket_utc, channel_id) DO UPDATE SET
+                "INSERT INTO grid_samples (show_id, bucket_utc, channel_id, group_id, platform, ccv, ccv_status, source, views, likes, chat_msgs, shares, gifts, coverage_pct, extras_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(show_id, bucket_utc, channel_id) DO UPDATE SET
                    ccv=excluded.ccv, ccv_status=excluded.ccv_status, source=excluded.source,
                    views=excluded.views, likes=excluded.likes, chat_msgs=excluded.chat_msgs,
                    shares=excluded.shares, gifts=excluded.gifts, coverage_pct=excluded.coverage_pct,
                    extras_json=excluded.extras_json",
             )
+            .bind(show_id)
             .bind(s.bucket_utc.to_rfc3339())
             .bind(&s.channel_id)
             .bind(&s.group_id)
@@ -666,13 +802,17 @@ async fn apply_command(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, cmd: &DbCom
             .execute(&mut **tx)
             .await?;
         }
-        DbCommand::UpsertOverride(ov) => {
+        DbCommand::UpsertOverride {
+            show_id,
+            override_item: ov,
+        } => {
             sqlx::query(
-                "INSERT INTO manual_overrides (id, channel_id, metric_name, bucket_utc, value, operator_note, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO manual_overrides (id, show_id, channel_id, metric_name, bucket_utc, value, operator_note, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(id) DO UPDATE SET value=excluded.value, operator_note=excluded.operator_note, updated_at=excluded.updated_at",
             )
             .bind(&ov.id)
+            .bind(show_id)
             .bind(&ov.channel_id)
             .bind(&ov.metric_name)
             .bind(ov.bucket_utc.map(|d| d.to_rfc3339()))
@@ -713,40 +853,52 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_reset_accounting_now_clears_tables() {
+    async fn test_reset_accounting_now_clears_only_target_show() {
         let tmp_dir = std::env::temp_dir().join(format!("pgmwatch-db-test-{}", uuid::Uuid::new_v4()));
         let db_path = tmp_dir.join("test.sqlite");
         let db = DbHandle::open(&db_path, 200).await.expect("open db");
 
-        sqlx::query(
-            "INSERT INTO grid_samples (bucket_utc, channel_id, group_id, platform, ccv, ccv_status, source, coverage_pct, extras_json)
-             VALUES ('2026-11-22T00:00:00Z', 'ch-1', 'en', 'youtube', 1200, 'VALUE', 'AUTO_VIEWER', 100.0, '{}')",
-        )
-        .execute(&db.pool)
-        .await
-        .expect("insert sample");
+        for sid in ["show-1", "show-2"] {
+            sqlx::query(
+                "INSERT INTO grid_samples (show_id, bucket_utc, channel_id, group_id, platform, ccv, ccv_status, source, coverage_pct, extras_json)
+                 VALUES (?1, '2026-11-22T00:00:00Z', 'ch-1', 'en', 'youtube', 1200, 'VALUE', 'AUTO_VIEWER', 100.0, '{}')",
+            )
+            .bind(sid)
+            .execute(&db.pool)
+            .await
+            .expect("insert sample");
 
-        sqlx::query(
-            "INSERT INTO matches (id, show_id, label, started_at)
-             VALUES ('m-1', 'show-1', 'Game 1', '2026-11-22T00:00:00Z')",
-        )
-        .execute(&db.pool)
-        .await
-        .expect("insert match");
+            sqlx::query(
+                "INSERT INTO matches (id, show_id, label, started_at)
+                 VALUES (?1, ?2, 'Game 1', '2026-11-22T00:00:00Z')",
+            )
+            .bind(format!("m-{sid}"))
+            .bind(sid)
+            .execute(&db.pool)
+            .await
+            .expect("insert match");
 
-        sqlx::query(
-            "INSERT INTO manual_overrides (id, channel_id, metric_name, bucket_utc, value, operator_note, updated_at)
-             VALUES ('ov-1', 'ch-1', 'ccv', '2026-11-22T00:00:00Z', 1500.0, 'fix', '2026-11-22T00:01:00Z')",
-        )
-        .execute(&db.pool)
-        .await
-        .expect("insert override");
+            sqlx::query(
+                "INSERT INTO manual_overrides (id, show_id, channel_id, metric_name, bucket_utc, value, operator_note, updated_at)
+                 VALUES (?1, ?2, 'ch-1', 'ccv', '2026-11-22T00:00:00Z', 1500.0, 'fix', '2026-11-22T00:01:00Z')",
+            )
+            .bind(format!("ov-{sid}"))
+            .bind(sid)
+            .execute(&db.pool)
+            .await
+            .expect("insert override");
+        }
 
-        db.reset_accounting_now().await.expect("reset accounting");
+        db.reset_accounting_now("show-1").await.expect("reset show-1");
 
-        assert!(db.load_grid_samples(None).await.unwrap().is_empty());
-        assert!(db.load_matches().await.unwrap().is_empty());
-        assert!(db.load_overrides().await.unwrap().is_empty());
+        assert!(db.load_grid_samples("show-1", None).await.unwrap().is_empty());
+        assert!(db.load_matches("show-1").await.unwrap().is_empty());
+        assert!(db.load_overrides("show-1").await.unwrap().is_empty());
+
+        // show-2 data must remain completely untouched
+        assert_eq!(db.load_grid_samples("show-2", None).await.unwrap().len(), 1);
+        assert_eq!(db.load_matches("show-2").await.unwrap().len(), 1);
+        assert_eq!(db.load_overrides("show-2").await.unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

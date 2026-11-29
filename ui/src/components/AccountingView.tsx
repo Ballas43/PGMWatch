@@ -117,6 +117,7 @@ export function AccountingView({ snapshot, onRefresh }: AccountingViewProps) {
     }
   }, []);
 
+  const activeShowId = snapshot?.show.show_id ?? null;
   useEffect(() => {
     const controller = new AbortController();
     void loadAccounting(controller.signal);
@@ -125,7 +126,7 @@ export function AccountingView({ snapshot, onRefresh }: AccountingViewProps) {
       controller.abort();
       window.clearInterval(t);
     };
-  }, [loadAccounting]);
+  }, [loadAccounting, activeShowId]);
 
   const saveScheduleWindow = async (
     nextStart: string | null,

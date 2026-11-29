@@ -745,6 +745,7 @@ impl SupervisorState {
                 }
             }
         }
+        let show_id = self.show.read().await.show_id.clone();
         for (ch, update) in updates {
             let sample = GridSample {
                 bucket_utc: bucket,
@@ -763,7 +764,12 @@ impl SupervisorState {
                 extras_json: update.extras,
             };
             new_samples.push(sample.clone());
-            self.db.enqueue(DbCommand::UpsertGridSample(sample)).await;
+            self.db
+                .enqueue(DbCommand::UpsertGridSample {
+                    show_id: show_id.clone(),
+                    sample,
+                })
+                .await;
         }
 
         {

@@ -304,9 +304,9 @@ pub(crate) async fn post_create_show(
         channels: Vec::new(),
     };
 
-    if req.reset_accounting {
-        st.reset_accounting().await;
-    }
+    // A newly created show gets its own fresh `show_id`, so its accounting starts clean
+    // automatically without wiping the previous show's history.
+    let _ = req.reset_accounting;
     st.apply_show_preset(preset).await;
     Json(st.snapshot().await).into_response()
 }
@@ -343,10 +343,12 @@ pub(crate) async fn post_import_show(
             )
                 .into_response();
         }
+        // Switch to the imported show first so `reset_accounting` only clears the imported show,
+        // never the previously active show.
+        st.apply_show_preset(req.preset).await;
         if req.reset_accounting {
             st.reset_accounting().await;
         }
-        st.apply_show_preset(req.preset).await;
     } else {
         let active_id = st.show.read().await.show_id.clone();
         if req.preset.show_id == active_id {
