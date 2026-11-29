@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Sparkles, X } from "lucide-react";
+import { CalendarRange, Sparkles, X } from "lucide-react";
 import {
   ChannelRuntimeSnapshot,
   DashboardSnapshot,
@@ -8,12 +8,13 @@ import {
 } from "../types";
 import { ANALYTICS_GLOSSARY } from "../utils/analyticsGlossary";
 import { formatLocalHm } from "../utils/time";
-import { ChartInspector } from "./ccv-chart/ChartInspector";
+import { ChartInspector, RangeInspector } from "./ccv-chart/ChartInspector";
 import {
   buildChartSeries,
   ChartMode,
   ChartSeries,
   computeMatchBands,
+  computeRangeSummary,
   computeXTickIndices,
   formatCompactAxis,
   niceAxisMax,
@@ -45,6 +46,9 @@ export function CcvTimelineChart({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [pinnedIdx, setPinnedIdx] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [rangeMode, setRangeMode] = useState(false);
+  const [rangeSel, setRangeSel] = useState<{ start: number; end: number } | null>(null);
+  const [isRangeDragging, setIsRangeDragging] = useState(false);
   const [hiddenIds, setHiddenIds] = useState<Record<string, boolean>>({});
   const [legendExpanded, setLegendExpanded] = useState(false);
 
@@ -55,7 +59,13 @@ export function CcvTimelineChart({
     if (hoverIdx !== null && hoverIdx >= timeline.length) {
       setHoverIdx(null);
     }
-  }, [hoverIdx, pinnedIdx, timeline.length]);
+    if (
+      rangeSel !== null &&
+      (rangeSel.start >= timeline.length || rangeSel.end >= timeline.length)
+    ) {
+      setRangeSel(null);
+    }
+  }, [hoverIdx, pinnedIdx, rangeSel, timeline.length]);
 
   const { channelSeries, categorySeries, peakIdx } = useMemo(
     () => buildChartSeries(timeline, channels, groups),
@@ -172,6 +182,27 @@ export function CcvTimelineChart({
           <button
             type="button"
             onClick={() => {
+              setRangeMode((prev) => {
+                const next = !prev;
+                if (!next) setRangeSel(null);
+                return next;
+              });
+            }}
+            aria-pressed={rangeMode}
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 transition-colors ${
+              rangeMode || rangeSel !== null
+                ? "border-[var(--accent)]/55 bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                : "border-[var(--border-hairline)] bg-[var(--bg-raised)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            }`}
+            title="Drag across the graph to compute Peak, Avg, and Hours Watched for a custom time period (or hold Shift + drag anytime)"
+          >
+            <CalendarRange size={11} strokeWidth={1.75} aria-hidden="true" />
+            <span>{rangeMode ? "Select Range: ON" : "Select Range"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setRangeSel(null);
               setHoverIdx(null);
               setPinnedIdx(peakIdx);
             }}
@@ -184,7 +215,7 @@ export function CcvTimelineChart({
               {formatLocalHm(timeline[peakIdx].bucket_utc)})
             </span>
           </button>
-          {pinnedIdx !== null && (
+          {pinnedIdx !== null && rangeSel === null && (
             <button
               type="button"
               onClick={() => setPinnedIdx(null)}
@@ -257,6 +288,8 @@ export function CcvTimelineChart({
           } else if (e.key === "Escape") {
             setPinnedIdx(null);
             setHoverIdx(null);
+            setRangeSel(null);
+            setRangeMode(false);
           }
         }}
         className="rounded-lg border border-[var(--border-hairline)]/60 bg-[var(--bg-page)]/40 p-1 focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent)]"
@@ -268,25 +301,49 @@ export function CcvTimelineChart({
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
             const idx = idxFromClientX(e.clientX);
-            setIsDragging(true);
-            setHoverIdx(idx);
-            setPinnedIdx(idx);
+            if (rangeMode || e.shiftKey) {
+              setIsRangeDragging(true);
+              setRangeSel({ start: idx, end: idx });
+              setHoverIdx(idx);
+            } else {
+              setRangeSel(null);
+              setIsDragging(true);
+              setHoverIdx(idx);
+              setPinnedIdx(idx);
+            }
           }}
           onPointerMove={(e) => {
             const idx = idxFromClientX(e.clientX);
             setHoverIdx(idx);
-            if (isDragging) setPinnedIdx(idx);
+            if (isRangeDragging) {
+              setRangeSel((prev) => (prev ? { ...prev, end: idx } : { start: idx, end: idx }));
+            } else if (isDragging) {
+              setPinnedIdx(idx);
+            }
           }}
           onPointerUp={(e) => {
             if (e.currentTarget.hasPointerCapture(e.pointerId)) {
               e.currentTarget.releasePointerCapture(e.pointerId);
             }
-            setPinnedIdx(idxFromClientX(e.clientX));
-            setIsDragging(false);
+            const idx = idxFromClientX(e.clientX);
+            if (isRangeDragging) {
+              setRangeSel((prev) => {
+                if (!prev) return null;
+                if (prev.start === idx) return null;
+                return { start: prev.start, end: idx };
+              });
+              setIsRangeDragging(false);
+            } else {
+              setPinnedIdx(idx);
+              setIsDragging(false);
+            }
           }}
-          onPointerCancel={() => setIsDragging(false)}
+          onPointerCancel={() => {
+            setIsDragging(false);
+            setIsRangeDragging(false);
+          }}
           onPointerLeave={() => {
-            if (!isDragging) setHoverIdx(null);
+            if (!isDragging && !isRangeDragging) setHoverIdx(null);
           }}
         >
           <defs>
@@ -403,6 +460,41 @@ export function CcvTimelineChart({
             fillOpacity="0.85"
           />
 
+          {rangeSel && (() => {
+            const rStart = Math.max(0, Math.min(timeline.length - 1, Math.min(rangeSel.start, rangeSel.end)));
+            const rEnd = Math.max(0, Math.min(timeline.length - 1, Math.max(rangeSel.start, rangeSel.end)));
+            const rx1 = xFor(rStart);
+            const rx2 = xFor(rEnd);
+            return (
+              <g className="pointer-events-none">
+                <rect
+                  x={rx1}
+                  y={PAD.top}
+                  width={Math.max(2, rx2 - rx1)}
+                  height={PLOT_H}
+                  fill="var(--accent)"
+                  fillOpacity="0.16"
+                />
+                <line
+                  x1={rx1}
+                  x2={rx1}
+                  y1={PAD.top}
+                  y2={PAD.top + PLOT_H}
+                  stroke="var(--accent)"
+                  strokeWidth="1.5"
+                />
+                <line
+                  x1={rx2}
+                  x2={rx2}
+                  y1={PAD.top}
+                  y2={PAD.top + PLOT_H}
+                  stroke="var(--accent)"
+                  strokeWidth="1.5"
+                />
+              </g>
+            );
+          })()}
+
           <g className="pointer-events-none">
             <line
               x1={xFor(activeIdx)}
@@ -454,15 +546,33 @@ export function CcvTimelineChart({
         </svg>
       </div>
 
-      <ChartInspector
-        activePoint={activePoint}
-        activeMatch={activeMatch}
-        series={mode === "combined" ? categorySeries : activeSeriesList}
-        hiddenIds={hiddenIds}
-        isDragging={isDragging}
-        isShowingPinned={isShowingPinned}
-        isShowingLatest={isShowingLatest}
-      />
+      {(() => {
+        const inspectorSeries = mode === "combined" ? categorySeries : activeSeriesList;
+        const rangeSummary =
+          rangeSel && rangeSel.start !== rangeSel.end
+            ? computeRangeSummary(timeline, rangeSel.start, rangeSel.end, inspectorSeries)
+            : null;
+        if (rangeSummary) {
+          return (
+            <RangeInspector
+              summary={rangeSummary}
+              hiddenIds={hiddenIds}
+              onClear={() => setRangeSel(null)}
+            />
+          );
+        }
+        return (
+          <ChartInspector
+            activePoint={activePoint}
+            activeMatch={activeMatch}
+            series={inspectorSeries}
+            hiddenIds={hiddenIds}
+            isDragging={isDragging}
+            isShowingPinned={isShowingPinned}
+            isShowingLatest={isShowingLatest}
+          />
+        );
+      })()}
     </div>
   );
 }

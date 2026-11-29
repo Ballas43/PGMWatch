@@ -210,3 +210,86 @@ export function computeMatchBands(
     })
     .filter((b): b is MatchBand => b !== null);
 }
+
+export interface RangeSeriesStat {
+  id: string;
+  label: string;
+  color: string;
+  peak: number;
+  avg: number;
+  hoursWatched: number;
+}
+
+export interface RangeSummary {
+  startIdx: number;
+  endIdx: number;
+  startUtc: string;
+  endUtc: string;
+  minutes: number;
+  peakCcv: number;
+  peakUtc: string;
+  avgCcv: number;
+  hoursWatched: number;
+  seriesStats: RangeSeriesStat[];
+}
+
+export function computeRangeSummary(
+  timeline: GridPoint[],
+  rawStart: number,
+  rawEnd: number,
+  series: ChartSeries[]
+): RangeSummary | null {
+  if (timeline.length === 0) return null;
+  const maxIdx = timeline.length - 1;
+  const a = Math.max(0, Math.min(maxIdx, rawStart));
+  const b = Math.max(0, Math.min(maxIdx, rawEnd));
+  const startIdx = Math.min(a, b);
+  const endIdx = Math.max(a, b);
+  const slice = timeline.slice(startIdx, endIdx + 1);
+  if (slice.length === 0) return null;
+
+  let peakCcv = -1;
+  let peakUtc = slice[0].bucket_utc;
+  let sumCcv = 0;
+  for (const pt of slice) {
+    sumCcv += pt.combined_ccv;
+    if (pt.combined_ccv > peakCcv) {
+      peakCcv = pt.combined_ccv;
+      peakUtc = pt.bucket_utc;
+    }
+  }
+  const minutes = slice.length;
+  const seriesStats: RangeSeriesStat[] = series
+    .map((s) => {
+      let sPeak = 0;
+      let sSum = 0;
+      for (const pt of slice) {
+        const v = s.getValue(pt);
+        sSum += v;
+        if (v > sPeak) sPeak = v;
+      }
+      return {
+        id: s.id,
+        label: s.label,
+        color: s.color,
+        peak: sPeak,
+        avg: Math.round(sSum / minutes),
+        hoursWatched: sSum / 60,
+      };
+    })
+    .filter((st) => st.peak > 0)
+    .sort((x, y) => y.peak - x.peak);
+
+  return {
+    startIdx,
+    endIdx,
+    startUtc: slice[0].bucket_utc,
+    endUtc: slice[slice.length - 1].bucket_utc,
+    minutes,
+    peakCcv: Math.max(0, peakCcv),
+    peakUtc,
+    avgCcv: Math.round(sumCcv / minutes),
+    hoursWatched: sumCcv / 60,
+    seriesStats,
+  };
+}
