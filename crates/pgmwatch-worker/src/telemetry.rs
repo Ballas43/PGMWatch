@@ -356,32 +356,39 @@ impl PtsDiscontinuityTracker {
 /// warmup) and isolated 1-2 frame HLS/DASH ABR splice glitches; fires only on sustained corruption
 /// (>=4 corrupt packets/frames within 10s, or >=3 consecutive errors).
 pub(crate) struct CorruptDecodeTracker {
-    started_at: Instant,
+    started_at: Option<Instant>,
     recent_errors: VecDeque<Instant>,
     consecutive_errors: u32,
 }
 
 impl Default for CorruptDecodeTracker {
     fn default() -> Self {
-        Self::new(Instant::now())
+        Self {
+            started_at: None,
+            recent_errors: VecDeque::with_capacity(8),
+            consecutive_errors: 0,
+        }
     }
 }
 
 impl CorruptDecodeTracker {
+    #[cfg(test)]
     pub(crate) fn new(now: Instant) -> Self {
         Self {
-            started_at: now,
+            started_at: Some(now),
             recent_errors: VecDeque::with_capacity(8),
             consecutive_errors: 0,
         }
     }
 
-    pub(crate) fn record_ok(&mut self) {
+    pub(crate) fn record_ok(&mut self, now: Instant) {
+        self.started_at.get_or_insert(now);
         self.consecutive_errors = 0;
     }
 
     pub(crate) fn record_error(&mut self, now: Instant) -> bool {
-        if now.saturating_duration_since(self.started_at) < Duration::from_secs(2) {
+        let start = *self.started_at.get_or_insert(now);
+        if now.saturating_duration_since(start) < Duration::from_secs(2) {
             return false;
         }
         let window = Duration::from_secs(10);
@@ -660,20 +667,30 @@ mod tests {
 
         // Isolated 1-2 frame splice glitch after warmup must not fire
         assert!(!tracker.record_error(t0 + Duration::from_secs(3)));
-        tracker.record_ok();
+        tracker.record_ok(t0 + Duration::from_secs(4));
         assert!(!tracker.record_error(t0 + Duration::from_secs(6)));
-        tracker.record_ok();
+        tracker.record_ok(t0 + Duration::from_secs(7));
 
         // 3 consecutive errors MUST fire
         assert!(!tracker.record_error(t0 + Duration::from_secs(20)));
         assert!(!tracker.record_error(t0 + Duration::from_secs(21)));
         assert!(tracker.record_error(t0 + Duration::from_secs(22)));
 
+        // Lazy warmup: default tracker must start 2s warmup on first packet, not construction time
+        let mut lazy = CorruptDecodeTracker::default();
+        let t_open = t0 + Duration::from_secs(10);
+        assert!(!lazy.record_error(t_open));
+        assert!(!lazy.record_error(t_open + Duration::from_millis(1500)));
+        lazy.record_ok(t_open + Duration::from_secs(2));
+        assert!(!lazy.record_error(t_open + Duration::from_secs(3)));
+        assert!(!lazy.record_error(t_open + Duration::from_secs(4)));
+        assert!(lazy.record_error(t_open + Duration::from_secs(5)));
+
         // Or >=4 non-consecutive errors within 10s MUST fire
         let mut tracker2 = CorruptDecodeTracker::new(t0);
         for s in [5u64, 7, 9] {
             assert!(!tracker2.record_error(t0 + Duration::from_secs(s)));
-            tracker2.record_ok();
+            tracker2.record_ok(t0 + Duration::from_secs(s) + Duration::from_millis(200));
         }
         assert!(tracker2.record_error(t0 + Duration::from_secs(11)));
     }

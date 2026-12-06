@@ -52,7 +52,19 @@ export function CcvTimelineChart({
   const [hiddenIds, setHiddenIds] = useState<Record<string, boolean>>({});
   const [legendExpanded, setLegendExpanded] = useState(false);
 
+  const effectiveMode: ChartMode =
+    mode === "category" && groups.length === 0 ? "top_streams" : mode;
+  const firstBucketUtc = timeline[0]?.bucket_utc ?? null;
+  const prevFirstBucketRef = useRef<string | null>(firstBucketUtc);
+
   useEffect(() => {
+    if (prevFirstBucketRef.current !== firstBucketUtc) {
+      prevFirstBucketRef.current = firstBucketUtc;
+      setPinnedIdx(null);
+      setHoverIdx(null);
+      setRangeSel(null);
+      return;
+    }
     if (pinnedIdx !== null && pinnedIdx >= timeline.length) {
       setPinnedIdx(null);
     }
@@ -65,7 +77,7 @@ export function CcvTimelineChart({
     ) {
       setRangeSel(null);
     }
-  }, [hoverIdx, pinnedIdx, rangeSel, timeline.length]);
+  }, [firstBucketUtc, hoverIdx, pinnedIdx, rangeSel, timeline.length]);
 
   const { channelSeries, categorySeries, peakIdx } = useMemo(
     () => buildChartSeries(timeline, channels, groups),
@@ -83,6 +95,89 @@ export function CcvTimelineChart({
     [matches, timeline]
   );
 
+  const activeSeriesList: ChartSeries[] = useMemo(
+    () =>
+      effectiveMode === "category"
+        ? categorySeries
+        : effectiveMode === "top_streams"
+        ? channelSeries.slice(0, 8)
+        : effectiveMode === "all_streams"
+        ? channelSeries
+        : [],
+    [categorySeries, channelSeries, effectiveMode]
+  );
+
+  const visibleSeries = useMemo(
+    () => activeSeriesList.filter((s) => !hiddenIds[s.id]),
+    [activeSeriesList, hiddenIds]
+  );
+
+  const { maxVal, yTicks, combinedPath, combinedAreaPath, seriesPaths } = useMemo(() => {
+    if (timeline.length === 0) {
+      return {
+        maxVal: 100,
+        yTicks: [0, 25, 50, 75, 100],
+        combinedPath: "",
+        combinedAreaPath: "",
+        seriesPaths: [] as Array<{ id: string; color: string; d: string }>,
+      };
+    }
+    let rawMax = 100;
+    for (const pt of timeline) {
+      if (pt.combined_ccv > rawMax) rawMax = pt.combined_ccv;
+      for (const s of visibleSeries) {
+        const v = s.getValue(pt);
+        if (v > rawMax) rawMax = v;
+      }
+    }
+    const niceMax = niceAxisMax(rawMax);
+    const ticks = [0, 0.25, 0.5, 0.75, 1].map((t) => Math.round(niceMax * t));
+    const localXFor = (i: number) =>
+      PAD.left + (timeline.length <= 1 ? PLOT_W / 2 : (i / (timeline.length - 1)) * PLOT_W);
+    const localYFor = (val: number) => PAD.top + PLOT_H - (val / niceMax) * PLOT_H;
+    const cPath = timeline
+      .map(
+        (p, i) =>
+          `${i === 0 ? "M" : "L"}${localXFor(i).toFixed(1)},${localYFor(p.combined_ccv).toFixed(1)}`
+      )
+      .join(" ");
+    const cArea = `${cPath} L${localXFor(timeline.length - 1).toFixed(1)},${(
+      PAD.top + PLOT_H
+    ).toFixed(1)} L${localXFor(0).toFixed(1)},${(PAD.top + PLOT_H).toFixed(1)} Z`;
+    const sPaths = visibleSeries.map((s) => ({
+      id: s.id,
+      color: s.color,
+      d: timeline
+        .map(
+          (p, i) =>
+            `${i === 0 ? "M" : "L"}${localXFor(i).toFixed(1)},${localYFor(s.getValue(p)).toFixed(1)}`
+        )
+        .join(" "),
+    }));
+    return {
+      maxVal: niceMax,
+      yTicks: ticks,
+      combinedPath: cPath,
+      combinedAreaPath: cArea,
+      seriesPaths: sPaths,
+    };
+  }, [timeline, visibleSeries]);
+
+  const inspectorSeries = effectiveMode === "combined" ? categorySeries : activeSeriesList;
+
+  const normalizedRange = useMemo(() => {
+    if (!rangeSel || timeline.length === 0) return null;
+    const maxIdx = timeline.length - 1;
+    const start = Math.max(0, Math.min(maxIdx, Math.min(rangeSel.start, rangeSel.end)));
+    const end = Math.max(0, Math.min(maxIdx, Math.max(rangeSel.start, rangeSel.end)));
+    return { start, end };
+  }, [rangeSel, timeline.length]);
+
+  const rangeSummary = useMemo(() => {
+    if (!normalizedRange || normalizedRange.start === normalizedRange.end) return null;
+    return computeRangeSummary(timeline, normalizedRange.start, normalizedRange.end, inspectorSeries);
+  }, [inspectorSeries, normalizedRange, timeline]);
+
   if (timeline.length === 0) {
     return (
       <div className="flex h-[300px] items-center justify-center rounded-lg border border-dashed border-[var(--border-hairline)] text-sm text-[var(--text-muted)]">
@@ -91,34 +186,7 @@ export function CcvTimelineChart({
     );
   }
 
-  const activeSeriesList: ChartSeries[] =
-    mode === "category"
-      ? categorySeries
-      : mode === "top_streams"
-      ? channelSeries.slice(0, 8)
-      : mode === "all_streams"
-      ? channelSeries
-      : [];
-  const visibleSeries = activeSeriesList.filter((s) => !hiddenIds[s.id]);
-
-  let rawMax = 100;
-  for (const pt of timeline) {
-    if (pt.combined_ccv > rawMax) rawMax = pt.combined_ccv;
-    for (const s of visibleSeries) {
-      const v = s.getValue(pt);
-      if (v > rawMax) rawMax = v;
-    }
-  }
-  const maxVal = niceAxisMax(rawMax);
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => Math.round(maxVal * t));
   const yFor = (val: number) => PAD.top + PLOT_H - (val / maxVal) * PLOT_H;
-
-  const combinedPath = timeline
-    .map((p, i) => `${i === 0 ? "M" : "L"}${xFor(i).toFixed(1)},${yFor(p.combined_ccv).toFixed(1)}`)
-    .join(" ");
-  const combinedAreaPath = `${combinedPath} L${xFor(timeline.length - 1).toFixed(1)},${(
-    PAD.top + PLOT_H
-  ).toFixed(1)} L${xFor(0).toFixed(1)},${(PAD.top + PLOT_H).toFixed(1)} Z`;
 
   const idxFromClientX = (clientX: number): number => {
     const svg = svgRef.current;
@@ -140,7 +208,7 @@ export function CcvTimelineChart({
   const activeMatch = matchBands.find((b) => activeIdx >= b.startIdx && activeIdx <= b.endIdx);
 
   const legendItems =
-    mode === "all_streams" && !legendExpanded
+    effectiveMode === "all_streams" && !legendExpanded
       ? activeSeriesList.slice(0, 12)
       : activeSeriesList;
 
@@ -165,10 +233,10 @@ export function CcvTimelineChart({
               key={val}
               type="button"
               role="tab"
-              aria-selected={mode === val}
+              aria-selected={effectiveMode === val}
               onClick={() => setMode(val)}
               className={`rounded-md px-2.5 py-1 transition-colors ${
-                mode === val
+                effectiveMode === val
                   ? "bg-[var(--bg-card)] font-medium text-[var(--text-primary)] shadow-sm"
                   : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
               }`}
@@ -259,7 +327,7 @@ export function CcvTimelineChart({
               </button>
             );
           })}
-          {mode === "all_streams" && activeSeriesList.length > 12 && (
+          {effectiveMode === "all_streams" && activeSeriesList.length > 12 && (
             <button
               type="button"
               onClick={() => setLegendExpanded((prev) => !prev)}
@@ -279,10 +347,12 @@ export function CcvTimelineChart({
         onKeyDown={(e) => {
           if (e.key === "ArrowLeft") {
             e.preventDefault();
+            setRangeSel(null);
             setHoverIdx(null);
             setPinnedIdx((prev) => Math.max(0, (prev ?? activeIdx) - 1));
           } else if (e.key === "ArrowRight") {
             e.preventDefault();
+            setRangeSel(null);
             setHoverIdx(null);
             setPinnedIdx((prev) => Math.min(timeline.length - 1, (prev ?? activeIdx) + 1));
           } else if (e.key === "Escape") {
@@ -299,6 +369,7 @@ export function CcvTimelineChart({
           viewBox={`0 0 ${CHART_W} ${CHART_H}`}
           className="h-auto w-full cursor-crosshair select-none touch-none"
           onPointerDown={(e) => {
+            if (e.button !== 0) return;
             e.currentTarget.setPointerCapture(e.pointerId);
             const idx = idxFromClientX(e.clientX);
             if (rangeMode || e.shiftKey) {
@@ -328,12 +399,11 @@ export function CcvTimelineChart({
             const idx = idxFromClientX(e.clientX);
             if (isRangeDragging) {
               setRangeSel((prev) => {
-                if (!prev) return null;
-                if (prev.start === idx) return null;
+                if (!prev || prev.start === idx) return null;
                 return { start: prev.start, end: idx };
               });
               setIsRangeDragging(false);
-            } else {
+            } else if (isDragging) {
               setPinnedIdx(idx);
               setIsDragging(false);
             }
@@ -341,6 +411,7 @@ export function CcvTimelineChart({
           onPointerCancel={() => {
             setIsDragging(false);
             setIsRangeDragging(false);
+            setRangeSel((prev) => (prev && prev.start === prev.end ? null : prev));
           }}
           onPointerLeave={() => {
             if (!isDragging && !isRangeDragging) setHoverIdx(null);
@@ -427,30 +498,22 @@ export function CcvTimelineChart({
             d={combinedPath}
             fill="none"
             stroke="var(--accent)"
-            strokeWidth={mode === "combined" ? "2.4" : "1.8"}
-            strokeDasharray={mode === "combined" ? undefined : "5 3"}
+            strokeWidth={effectiveMode === "combined" ? "2.4" : "1.8"}
+            strokeDasharray={effectiveMode === "combined" ? undefined : "5 3"}
             strokeLinejoin="round"
           />
 
-          {visibleSeries.map((s) => {
-            const d = timeline
-              .map(
-                (p, i) =>
-                  `${i === 0 ? "M" : "L"}${xFor(i).toFixed(1)},${yFor(s.getValue(p)).toFixed(1)}`
-              )
-              .join(" ");
-            return (
-              <path
-                key={s.id}
-                d={d}
-                fill="none"
-                stroke={s.color}
-                strokeWidth="2"
-                strokeLinejoin="round"
-                strokeOpacity="0.92"
-              />
-            );
-          })}
+          {seriesPaths.map((s) => (
+            <path
+              key={s.id}
+              d={s.d}
+              fill="none"
+              stroke={s.color}
+              strokeWidth="2"
+              strokeLinejoin="round"
+              strokeOpacity="0.92"
+            />
+          ))}
 
           <circle
             cx={xFor(peakIdx)}
@@ -460,40 +523,34 @@ export function CcvTimelineChart({
             fillOpacity="0.85"
           />
 
-          {rangeSel && (() => {
-            const rStart = Math.max(0, Math.min(timeline.length - 1, Math.min(rangeSel.start, rangeSel.end)));
-            const rEnd = Math.max(0, Math.min(timeline.length - 1, Math.max(rangeSel.start, rangeSel.end)));
-            const rx1 = xFor(rStart);
-            const rx2 = xFor(rEnd);
-            return (
-              <g className="pointer-events-none">
-                <rect
-                  x={rx1}
-                  y={PAD.top}
-                  width={Math.max(2, rx2 - rx1)}
-                  height={PLOT_H}
-                  fill="var(--accent)"
-                  fillOpacity="0.16"
-                />
-                <line
-                  x1={rx1}
-                  x2={rx1}
-                  y1={PAD.top}
-                  y2={PAD.top + PLOT_H}
-                  stroke="var(--accent)"
-                  strokeWidth="1.5"
-                />
-                <line
-                  x1={rx2}
-                  x2={rx2}
-                  y1={PAD.top}
-                  y2={PAD.top + PLOT_H}
-                  stroke="var(--accent)"
-                  strokeWidth="1.5"
-                />
-              </g>
-            );
-          })()}
+          {normalizedRange && (
+            <g className="pointer-events-none">
+              <rect
+                x={xFor(normalizedRange.start)}
+                y={PAD.top}
+                width={Math.max(2, xFor(normalizedRange.end) - xFor(normalizedRange.start))}
+                height={PLOT_H}
+                fill="var(--accent)"
+                fillOpacity="0.16"
+              />
+              <line
+                x1={xFor(normalizedRange.start)}
+                x2={xFor(normalizedRange.start)}
+                y1={PAD.top}
+                y2={PAD.top + PLOT_H}
+                stroke="var(--accent)"
+                strokeWidth="1.5"
+              />
+              <line
+                x1={xFor(normalizedRange.end)}
+                x2={xFor(normalizedRange.end)}
+                y1={PAD.top}
+                y2={PAD.top + PLOT_H}
+                stroke="var(--accent)"
+                strokeWidth="1.5"
+              />
+            </g>
+          )}
 
           <g className="pointer-events-none">
             <line
@@ -546,33 +603,23 @@ export function CcvTimelineChart({
         </svg>
       </div>
 
-      {(() => {
-        const inspectorSeries = mode === "combined" ? categorySeries : activeSeriesList;
-        const rangeSummary =
-          rangeSel && rangeSel.start !== rangeSel.end
-            ? computeRangeSummary(timeline, rangeSel.start, rangeSel.end, inspectorSeries)
-            : null;
-        if (rangeSummary) {
-          return (
-            <RangeInspector
-              summary={rangeSummary}
-              hiddenIds={hiddenIds}
-              onClear={() => setRangeSel(null)}
-            />
-          );
-        }
-        return (
-          <ChartInspector
-            activePoint={activePoint}
-            activeMatch={activeMatch}
-            series={inspectorSeries}
-            hiddenIds={hiddenIds}
-            isDragging={isDragging}
-            isShowingPinned={isShowingPinned}
-            isShowingLatest={isShowingLatest}
-          />
-        );
-      })()}
+      {rangeSummary ? (
+        <RangeInspector
+          summary={rangeSummary}
+          hiddenIds={hiddenIds}
+          onClear={() => setRangeSel(null)}
+        />
+      ) : (
+        <ChartInspector
+          activePoint={activePoint}
+          activeMatch={activeMatch}
+          series={inspectorSeries}
+          hiddenIds={hiddenIds}
+          isDragging={isDragging}
+          isShowingPinned={isShowingPinned}
+          isShowingLatest={isShowingLatest}
+        />
+      )}
     </div>
   );
 }

@@ -7,7 +7,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use pgmwatch_core::models::{LanguageGroupConfig, ShowPreset};
+use pgmwatch_core::models::{AlertState, LanguageGroupConfig, ShowPreset};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -64,6 +64,34 @@ pub(crate) async fn post_show_schedule(
         s.clone()
     };
     st.persist_show_preset(&updated).await;
+
+    // If Stream End was cleared or extended (e.g. show went into overtime), immediately resume
+    // enabled channels that were auto-stopped for "Broadcast window ended".
+    let resume_ids: Vec<String> = {
+        let now = Utc::now();
+        let map = st.channels.read().await;
+        map.values()
+            .filter(|m| {
+                m.config.enabled
+                    && m.tracker.state == AlertState::Offline
+                    && m.tracker.status_reason.as_deref()
+                        == Some(crate::supervisor::BROADCAST_ENDED_REASON)
+                    && !crate::supervisor::is_channel_past_broadcast_end(
+                        updated.scheduled_end_at,
+                        m.config.broadcast_delay_secs,
+                        now,
+                    )
+            })
+            .map(|m| m.config.id.clone())
+            .collect()
+    };
+    for id in resume_ids {
+        let st_clone = Arc::clone(&st);
+        tokio::spawn(async move {
+            st_clone.reload_channel_worker(&id).await;
+        });
+    }
+
     st.recompute_live_accounting_totals().await;
     st.stats_notify.notify_one();
     st.broadcast_snapshot().await;

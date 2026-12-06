@@ -221,8 +221,7 @@ impl SupervisorState {
             ) {
                 let mut map = self.channels.write().await;
                 if let Some(m) = map.get_mut(&ch.id) {
-                    m.tracker
-                        .set_external_state(AlertState::Offline, "Broadcast window ended");
+                    crate::supervisor::mark_broadcast_window_ended(&mut m.tracker);
                 }
                 return;
             }
@@ -254,6 +253,9 @@ impl SupervisorState {
                             (AlertState::ExtractorErr, m)
                         }
                     };
+                    if !self.is_channel_runnable(&ch.id, &ch.url).await {
+                        return;
+                    }
                     let mut map = self.channels.write().await;
                     if let Some(m) = map.get_mut(&ch.id) {
                         m.tracker.set_external_state(state, msg);
@@ -262,16 +264,11 @@ impl SupervisorState {
                 }
             };
 
-            // Channel may have been paused, deleted, edited, or switched to another show while resolving.
-            let still_active = {
-                let map = self.channels.read().await;
-                map.get(&ch.id)
-                    .is_some_and(|m| m.config.enabled && m.config.url == ch.url)
-            };
-            if !still_active {
+            // Channel may have been paused, deleted, edited, switched, or passed broadcast end while resolving.
+            if !self.is_channel_runnable(&ch.id, &ch.url).await {
                 tracing::debug!(
                     channel_id = %ch.id,
-                    "Skipping worker spawn after resolve: channel paused, removed, or URL changed"
+                    "Skipping worker spawn after resolve: channel paused, removed, changed, or past broadcast end"
                 );
                 return;
             }
@@ -384,15 +381,9 @@ impl SupervisorState {
                 });
             }
 
-            {
-                let map = self.channels.read().await;
-                let still_valid = map
-                    .get(&ch.id)
-                    .is_some_and(|m| m.config.enabled && m.config.url == ch.url);
-                if !still_valid {
-                    let _ = child.start_kill();
-                    return;
-                }
+            if !self.is_channel_runnable(&ch.id, &ch.url).await {
+                let _ = child.start_kill();
+                return;
             }
             {
                 let mut map = self.channels.write().await;
@@ -684,13 +675,7 @@ impl SupervisorState {
                                 .await
                             {
                                 Ok(resolved) => {
-                                    let still_valid = st
-                                        .channels
-                                        .read()
-                                        .await
-                                        .get(&ch.id)
-                                        .is_some_and(|m| m.config.enabled && m.config.url == ch.url);
-                                    if !still_valid {
+                                    if !st.is_channel_runnable(&ch.id, &ch.url).await {
                                         return;
                                     }
                                     st.mse_hubs.invalidate(&ch.id).await;
@@ -735,6 +720,9 @@ impl SupervisorState {
                                         crate::resolver::ResolveError::Offline(_) => AlertState::Offline,
                                         crate::resolver::ResolveError::ExtractorFailed(_) => AlertState::ExtractorErr,
                                     };
+                                    if !st.is_channel_runnable(&ch.id, &ch.url).await {
+                                        return;
+                                    }
                                     let mut map = st.channels.write().await;
                                     if let Some(m) = map.get_mut(&ch.id)
                                         && m.config.enabled
@@ -828,8 +816,7 @@ impl SupervisorState {
                 let mut escalate_inc_id: Option<String> = None;
                 {
                     let mut map = self.channels.write().await;
-                    let wan_degraded = crate::supervisor::compute_local_wan_degraded(&map);
-                    if let Some(m) = map.get_mut(&channel_id) {
+                    let tr_opt = if let Some(m) = map.get_mut(&channel_id) {
                         m.audio = audio.clone();
                         m.video = video;
                         m.rx_kbps = rx_kbps;
@@ -841,27 +828,47 @@ impl SupervisorState {
                                 audio.short_term_lufs,
                             ));
                         }
-
-                        let tr = m.tracker.evaluate(
+                        Some(m.tracker.evaluate(
                             timestamp,
                             &active_faults,
                             ad_break,
                             interm,
                             &alerts_cfg,
-                        );
-                        let is_transport_only = |f: FaultKind| {
-                            matches!(f, FaultKind::StreamStall | FaultKind::CdnStarvation)
-                        };
+                        ))
+                    } else {
+                        None
+                    };
+
+                    // Evaluate local WAN state AFTER updating this channel's tracker so the
+                    // threshold-crossing channel itself is included in the >50% check.
+                    let wan_degraded = crate::supervisor::compute_local_wan_degraded(&map);
+
+                    if let (Some(tr), Some(m)) = (tr_opt, map.get_mut(&channel_id)) {
                         let suppress_wan_clip = wan_degraded
-                            && tr.clip_trigger_fault.is_some_and(is_transport_only);
+                            && tr
+                                .clip_trigger_fault
+                                .is_some_and(crate::supervisor::is_transport_fault);
                         clip_fault = if suppress_wan_clip {
                             None
                         } else {
                             tr.clip_trigger_fault
                         };
 
-                        if let Some(fault) = tr.opened_incident_fault {
-                            if !(wan_degraded && is_transport_only(fault)) {
+                        // Open incident normally, OR retroactively open if a previously
+                        // WAN-suppressed transport fault persists after local WAN recovers.
+                        let open_fault = tr.opened_incident_fault.or_else(|| {
+                            if !wan_degraded
+                                && m.active_incident_id.is_none()
+                                && matches!(tr.new_state, AlertState::Warning | AlertState::Critical)
+                            {
+                                m.tracker.active_faults.first().copied()
+                            } else {
+                                None
+                            }
+                        });
+
+                        if let Some(fault) = open_fault {
+                            if !(wan_degraded && crate::supervisor::is_transport_fault(fault)) {
                                 let id = Uuid::new_v4().to_string();
                                 m.active_incident_id = Some(id.clone());
                                 new_incident = Some(IncidentRecord {

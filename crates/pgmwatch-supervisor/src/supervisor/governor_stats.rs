@@ -166,15 +166,7 @@ impl SupervisorState {
                             m.config.broadcast_delay_secs,
                             now_utc,
                         ) {
-                            if m.tracker.state != AlertState::Offline
-                                || m.tracker.status_reason.as_deref()
-                                    != Some("Broadcast window ended")
-                            {
-                                m.tracker.set_external_state(
-                                    AlertState::Offline,
-                                    "Broadcast window ended",
-                                );
-                            }
+                            crate::supervisor::mark_broadcast_window_ended(&mut m.tracker);
                             continue;
                         }
                         if active_worker_ids.contains(&m.config.id) {
@@ -227,12 +219,19 @@ impl SupervisorState {
                                 if *st.shutdown_tx.borrow() {
                                     return;
                                 }
-                                // Cache now holds the live resolved media URL; spawn worker immediately.
+                                // Cache now holds the live resolved media URL; spawn worker immediately
+                                // unless channel was edited, disabled, or passed broadcast end while resolving.
+                                let sched_end = st.show.read().await.scheduled_end_at;
                                 let still_offline = {
                                     let map = st.channels.read().await;
                                     map.get(&ch.id).is_some_and(|m| {
                                         m.config.enabled
                                             && m.config.url == ch.url
+                                            && !crate::supervisor::is_channel_past_broadcast_end(
+                                                sched_end,
+                                                m.config.broadcast_delay_secs,
+                                                Utc::now(),
+                                            )
                                             && matches!(
                                                 m.tracker.state,
                                                 AlertState::Offline | AlertState::ExtractorErr
@@ -340,14 +339,7 @@ impl SupervisorState {
                         if let Some(inc_id) = m.active_incident_id.take() {
                             resolve_ids.push(inc_id);
                         }
-                        if m.tracker.state != AlertState::Offline
-                            || m.tracker.status_reason.as_deref() != Some("Broadcast window ended")
-                        {
-                            m.tracker.set_external_state(
-                                AlertState::Offline,
-                                "Broadcast window ended",
-                            );
-                        }
+                        crate::supervisor::mark_broadcast_window_ended(&mut m.tracker);
                     }
                 }
             }
@@ -900,16 +892,12 @@ impl SupervisorState {
             let s = self.show.read().await;
             (s.channels.clone(), s.scheduled_start_at, s.scheduled_end_at)
         };
+        // Do NOT pre-filter by raw `bucket_utc` before `prepare_accounting_samples`, because
+        // delayed channels (broadcast_delay_secs > 0) record their final program-time minutes
+        // after `sched_end`; `filter_samples_by_window` applies the exact window after delay-shift.
         let samples: Vec<GridSample> = {
             let cache = self.grid_samples.read().await;
-            cache
-                .values()
-                .filter(|s| {
-                    sched_start.is_none_or(|st| s.bucket_utc >= st)
-                        && sched_end.is_none_or(|en| s.bucket_utc <= en)
-                })
-                .cloned()
-                .collect()
+            cache.values().cloned().collect()
         };
         let overrides = self.overrides.read().await.clone();
         let merged = filter_samples_by_window(

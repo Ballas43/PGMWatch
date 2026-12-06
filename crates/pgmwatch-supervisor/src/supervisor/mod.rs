@@ -413,9 +413,15 @@ impl SupervisorState {
     }
 }
 
+/// Transport-level faults that can be caused by a local WAN outage on the monitoring host.
+pub(crate) fn is_transport_fault(f: FaultKind) -> bool {
+    matches!(f, FaultKind::StreamStall | FaultKind::CdnStarvation)
+}
+
 /// Detects when the monitoring host's own internet connection is degraded/down:
-/// more than 50% of active non-offline feeds across >=2 distinct platforms are simultaneously
-/// stalled or reacquiring. Single-platform outages (e.g. only Facebook down) return false.
+/// more than 50% of active, previously-connected feeds across >=2 distinct platforms are
+/// simultaneously stalled or reacquiring. Single-platform outages (e.g. only Facebook down),
+/// never-connected cold-start channels, and pre-existing `ExtractorErr` channels return false.
 pub(crate) fn compute_local_wan_degraded(channels: &HashMap<String, ManagedChannel>) -> bool {
     let mut monitored = 0usize;
     let mut stalled = 0usize;
@@ -423,16 +429,21 @@ pub(crate) fn compute_local_wan_degraded(channels: &HashMap<String, ManagedChann
         std::collections::HashSet::new();
 
     for m in channels.values() {
-        if !m.config.enabled || m.config.url.trim().starts_with("sim://") {
+        if !m.config.enabled
+            || m.config.url.trim().starts_with("sim://")
+            || m.resolved_via.is_none()
+        {
             continue;
         }
-        if matches!(m.tracker.state, AlertState::Offline | AlertState::LoginGated) {
+        if matches!(
+            m.tracker.state,
+            AlertState::Offline | AlertState::LoginGated | AlertState::ExtractorErr
+        ) {
             continue;
         }
         monitored += 1;
-        let is_transport_stalled = m.tracker.active_faults.iter().any(|f| {
-            matches!(f, FaultKind::StreamStall | FaultKind::CdnStarvation)
-        }) || matches!(m.tracker.state, AlertState::Reacquiring);
+        let is_transport_stalled = m.tracker.active_faults.iter().copied().any(is_transport_fault)
+            || matches!(m.tracker.state, AlertState::Reacquiring);
         if is_transport_stalled {
             stalled += 1;
             stalled_platforms.insert(m.config.platform);
@@ -445,6 +456,15 @@ pub(crate) fn compute_local_wan_degraded(channels: &HashMap<String, ManagedChann
 /// Tail grace after `scheduled_end_at + broadcast_delay_secs` so the final 1-minute bucket
 /// is captured cleanly before auto-stopping channel workers, alerts, and stats polling.
 pub(crate) const BROADCAST_END_GRACE_SECS: i64 = 30;
+pub(crate) const BROADCAST_ENDED_REASON: &str = "Broadcast window ended";
+
+pub(crate) fn mark_broadcast_window_ended(tracker: &mut ChannelAlertTracker) {
+    if tracker.state != AlertState::Offline
+        || tracker.status_reason.as_deref() != Some(BROADCAST_ENDED_REASON)
+    {
+        tracker.set_external_state(AlertState::Offline, BROADCAST_ENDED_REASON);
+    }
+}
 
 /// Returns `true` once wall-clock `now` has passed `scheduled_end_at + channel delay + grace`.
 pub(crate) fn is_channel_past_broadcast_end(
@@ -458,6 +478,20 @@ pub(crate) fn is_channel_past_broadcast_end(
     let cutoff = end_at
         + chrono::Duration::seconds(i64::from(broadcast_delay_secs) + BROADCAST_END_GRACE_SECS);
     now >= cutoff
+}
+
+impl SupervisorState {
+    /// Returns `true` if the channel is still present, enabled, matches `expected_url`,
+    /// and has not passed its delay-aware broadcast end cutoff.
+    pub(crate) async fn is_channel_runnable(&self, channel_id: &str, expected_url: &str) -> bool {
+        let sched_end = self.show.read().await.scheduled_end_at;
+        let map = self.channels.read().await;
+        map.get(channel_id).is_some_and(|m| {
+            m.config.enabled
+                && m.config.url == expected_url
+                && !is_channel_past_broadcast_end(sched_end, m.config.broadcast_delay_secs, Utc::now())
+        })
+    }
 }
 
 pub(super) fn new_managed_channel(config: ChannelConfig) -> ManagedChannel {
@@ -485,5 +519,87 @@ pub(super) fn new_managed_channel(config: ChannelConfig) -> ManagedChannel {
         rx_kbps: 0.0,
         active_incident_id: None,
         updated_at: Utc::now(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_chan(id: &str, platform: Platform, resolved: bool, state: AlertState, faults: Vec<FaultKind>) -> (String, ManagedChannel) {
+        let cfg = ChannelConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            platform,
+            tier: FeedTier::Simulcast,
+            url: format!("https://example.com/{id}"),
+            group_id: "g1".to_string(),
+            enabled: true,
+            priority: 0,
+            orientation_vertical: false,
+            live_streams_only: false,
+            target_lufs: None,
+            lufs_tolerance: None,
+            exclude_from_accounting: false,
+            broadcast_delay_secs: 0,
+        };
+        let mut m = new_managed_channel(cfg);
+        if resolved {
+            m.resolved_via = Some("yt-dlp".to_string());
+        }
+        m.tracker.state = state;
+        m.tracker.active_faults = faults;
+        (id.to_string(), m)
+    }
+
+    #[test]
+    fn test_wan_degraded_ignores_cold_start_and_single_platform_and_extractor_err() {
+        // Cold start: all 4 channels in Reacquiring but resolved_via = None -> must NOT trigger
+        let cold: HashMap<_, _> = [
+            mk_chan("yt1", Platform::Youtube, false, AlertState::Reacquiring, vec![]),
+            mk_chan("yt2", Platform::Youtube, false, AlertState::Reacquiring, vec![]),
+            mk_chan("fb1", Platform::Facebook, false, AlertState::Reacquiring, vec![]),
+            mk_chan("tw1", Platform::Twitch, false, AlertState::Reacquiring, vec![]),
+        ]
+        .into_iter()
+        .collect();
+        assert!(!compute_local_wan_degraded(&cold));
+
+        // Single-platform outage (3/4 YouTube stalled, 1 Facebook healthy) -> must NOT trigger
+        let single_plat: HashMap<_, _> = [
+            mk_chan("yt1", Platform::Youtube, true, AlertState::Critical, vec![FaultKind::StreamStall]),
+            mk_chan("yt2", Platform::Youtube, true, AlertState::Critical, vec![FaultKind::StreamStall]),
+            mk_chan("yt3", Platform::Youtube, true, AlertState::Critical, vec![FaultKind::StreamStall]),
+            mk_chan("fb1", Platform::Facebook, true, AlertState::Healthy, vec![]),
+        ]
+        .into_iter()
+        .collect();
+        assert!(!compute_local_wan_degraded(&single_plat));
+
+        // Multi-platform outage: 3 of 4 live channels stalled across YT + FB, plus 2 pre-existing
+        // ExtractorErr broken URLs that must not dilute `monitored` -> MUST trigger
+        let multi_plat: HashMap<_, _> = [
+            mk_chan("yt1", Platform::Youtube, true, AlertState::Critical, vec![FaultKind::StreamStall]),
+            mk_chan("yt2", Platform::Youtube, true, AlertState::Critical, vec![FaultKind::CdnStarvation]),
+            mk_chan("fb1", Platform::Facebook, true, AlertState::Reacquiring, vec![]),
+            mk_chan("tw1", Platform::Twitch, true, AlertState::Healthy, vec![]),
+            mk_chan("bad1", Platform::Tiktok, true, AlertState::ExtractorErr, vec![]),
+            mk_chan("bad2", Platform::Tiktok, true, AlertState::ExtractorErr, vec![]),
+        ]
+        .into_iter()
+        .collect();
+        assert!(compute_local_wan_degraded(&multi_plat));
+    }
+
+    #[test]
+    fn test_is_channel_past_broadcast_end_respects_delay_and_grace() {
+        let end = Utc::now();
+        assert!(!is_channel_past_broadcast_end(None, 0, end));
+        // 0s delay + 30s grace: not past at +29s, past at +30s
+        assert!(!is_channel_past_broadcast_end(Some(end), 0, end + chrono::Duration::seconds(29)));
+        assert!(is_channel_past_broadcast_end(Some(end), 0, end + chrono::Duration::seconds(30)));
+        // 600s delay + 30s grace: not past at +629s, past at +630s
+        assert!(!is_channel_past_broadcast_end(Some(end), 600, end + chrono::Duration::seconds(629)));
+        assert!(is_channel_past_broadcast_end(Some(end), 600, end + chrono::Duration::seconds(630)));
     }
 }

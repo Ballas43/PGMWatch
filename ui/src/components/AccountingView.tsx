@@ -399,6 +399,7 @@ export function AccountingView({ snapshot, onRefresh }: AccountingViewProps) {
             </span>
           </div>
           <CcvTimelineChart
+            key={snapshot?.show.show_id ?? "none"}
             timeline={sum?.timeline ?? []}
             matches={snapshot?.matches ?? []}
             channels={snapshot?.channels ?? []}

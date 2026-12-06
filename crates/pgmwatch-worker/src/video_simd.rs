@@ -72,27 +72,32 @@ impl VideoSimdAnalyzer {
         frame_interval_ms: u64,
         avg_qp: f32,
     ) -> VideoAnalysisResult {
+        if y_plane.is_empty() {
+            return VideoAnalysisResult {
+                luma_mean: 0.0,
+                luma_variance: 0.0,
+                frame_mad: 0.0,
+                changed_pct: 0.0,
+                blockiness_score: 1.0,
+                faults: Vec::new(),
+            };
+        }
         let expected = self.width * self.height;
-        let len = y_plane.len().min(expected).max(1);
+        let len = y_plane.len().min(expected);
         let slice = &y_plane[..len];
+        let is_first_frame = self.prev_y.is_none();
 
+        // Single-pass integer accumulation for mean, variance (E[X^2] - E[X]^2), MAD, and changed %.
+        // Max sum_sq = 14400 * 255^2 ~= 9.36e8 << u64::MAX, so integer variance is exact.
         let mut sum = 0u64;
-        for &px in slice {
-            sum += px as u64;
-        }
-        let mean = sum as f32 / len as f32;
-
-        let mut var_acc = 0.0f32;
-        for &px in slice {
-            let d = px as f32 - mean;
-            var_acc += d * d;
-        }
-        let variance = var_acc / len as f32;
-
+        let mut sum_sq = 0u64;
         let (frame_mad, changed_pct) = if let Some(ref prev) = self.prev_y {
             let mut mad_acc = 0u64;
             let mut changed = 0usize;
             for (&a, &b) in slice.iter().zip(prev.iter()) {
+                let a64 = a as u64;
+                sum += a64;
+                sum_sq += a64 * a64;
                 let d = a.abs_diff(b);
                 mad_acc += d as u64;
                 if d >= 3 {
@@ -104,8 +109,18 @@ impl VideoSimdAnalyzer {
                 (changed as f32 / len as f32) * 100.0,
             )
         } else {
+            for &a in slice {
+                let a64 = a as u64;
+                sum += a64;
+                sum_sq += a64 * a64;
+            }
             (16.0, 100.0)
         };
+        let len_f64 = len as f64;
+        let mean_f64 = sum as f64 / len_f64;
+        let mean = mean_f64 as f32;
+        let variance = ((sum_sq as f64 / len_f64) - mean_f64 * mean_f64).max(0.0) as f32;
+
         if let Some(ref mut prev) = self.prev_y {
             prev.clear();
             prev.extend_from_slice(slice);
@@ -134,7 +149,13 @@ impl VideoSimdAnalyzer {
                     && (self.last_non_black_luma <= 38.0
                         || (self.fade_down_steps >= 2 && self.last_non_black_luma <= 55.0));
             }
-            self.black_ms += frame_interval_ms;
+            // Don't credit up to 2,000ms of startup/reconnect wait on frame 1 to VideoBlack.
+            let black_step_ms = if is_first_frame {
+                frame_interval_ms.min(250)
+            } else {
+                frame_interval_ms
+            };
+            self.black_ms += black_step_ms;
             let threshold_ms = if self.black_entry_was_fade {
                 SMOOTH_FADE_BLACK_MS
             } else {
@@ -144,30 +165,25 @@ impl VideoSimdAnalyzer {
                 faults.push(FaultKind::VideoBlack);
             }
         } else {
+            let was_in_black = self.black_ms > 0;
             if !self.black_entry_was_fade
                 && (80..500).contains(&self.black_ms)
                 && self.pre_black_luma > 40.0
                 && mean > 40.0
             {
-                let now_ms = self.elapsed_ms;
-                while let Some(&ts) = self.recent_blinks_ms.front() {
-                    if now_ms.saturating_sub(ts) > 15_000 {
-                        self.recent_blinks_ms.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                self.recent_blinks_ms.push_back(now_ms);
+                prune_and_push_window(&mut self.recent_blinks_ms, self.elapsed_ms, 15_000);
                 if self.recent_blinks_ms.len() >= 2 {
                     faults.push(FaultKind::VideoBlink);
                 }
             }
             self.black_ms = 0;
             self.black_entry_was_fade = false;
-            if self.has_seen_non_black {
+            if was_in_black {
+                self.fade_down_steps = 0;
+            } else if self.has_seen_non_black {
                 if mean < self.last_non_black_luma - 3.0 {
                     self.fade_down_steps = self.fade_down_steps.saturating_add(1).min(10);
-                } else if mean > self.last_non_black_luma + 2.0 {
+                } else if mean >= self.last_non_black_luma - 1.0 {
                     self.fade_down_steps = 0;
                 }
             }
@@ -259,6 +275,40 @@ fn compute_block_gradient_ratio(y: &[u8], w: usize, h: usize) -> f32 {
     let b_avg = boundary as f32 / boundary_n.max(1) as f32;
     let i_avg = (interior as f32 / interior_n.max(1) as f32).max(0.5);
     b_avg / i_avg
+}
+
+pub(crate) fn prune_and_push_window(deque: &mut VecDeque<u64>, now_ms: u64, window_ms: u64) {
+    while let Some(&ts) = deque.front() {
+        if now_ms.saturating_sub(ts) > window_ms {
+            deque.pop_front();
+        } else {
+            break;
+        }
+    }
+    deque.push_back(now_ms);
+}
+
+/// 2x2 decimate RGB24 thumbnail into studio-swing BT.601 Y plane using fixed-point integer math.
+pub fn downsample_rgb_to_y_plane(rgb: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let (yw, yh) = (width / 2, height / 2);
+    let mut y_plane = vec![16u8; yw * yh];
+    if rgb.len() < width * height * 3 {
+        return y_plane;
+    }
+    for row in 0..yh {
+        let src_row_base = (row * 2) * width * 3;
+        let dst_row_base = row * yw;
+        for col in 0..yw {
+            let src_idx = src_row_base + (col * 2) * 3;
+            let r = rgb[src_idx] as u32;
+            let g = rgb[src_idx + 1] as u32;
+            let b = rgb[src_idx + 2] as u32;
+            // Exact BT.601 studio-swing: (0.257*R + 0.504*G + 0.098*B) + 16
+            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            y_plane[dst_row_base + col] = y.clamp(16, 235) as u8;
+        }
+    }
+    y_plane
 }
 
 pub fn encode_rgb_jpeg_b64(rgb: &[u8], width: u32, height: u32) -> anyhow::Result<String> {
@@ -455,5 +505,39 @@ mod tests {
             Some(2500),
             "Abrupt hard cut to black must trigger VideoBlack at 2500ms"
         );
+    }
+
+    #[test]
+    fn test_empty_slice_and_first_frame_startup_wait_cap() {
+        let mut simd = VideoSimdAnalyzer::new(false);
+        let empty_res = simd.analyze_y_plane(&[], 250, 20.0);
+        assert!(empty_res.faults.is_empty());
+
+        // Frame 1 arriving after 2000ms startup wait must NOT credit 2000ms to VideoBlack
+        let black = vec![16u8; 160 * 90];
+        let res1 = simd.analyze_y_plane(&black, 2000, 20.0);
+        assert!(!res1.faults.contains(&FaultKind::VideoBlack));
+        // Only 250ms credited on frame 1; 500ms more (750ms total) still must not fire
+        let res2 = simd.analyze_y_plane(&black, 500, 20.0);
+        assert!(!res2.faults.contains(&FaultKind::VideoBlack));
+    }
+
+    #[test]
+    fn test_stale_fade_down_steps_resets_on_steady_luma() {
+        let mut simd = VideoSimdAnalyzer::new(false);
+        let frame_luma = |v: u8| vec![v; 160 * 90];
+        // Ramp down twice, then hold steady at 50 for several frames
+        for l in [70u8, 60, 50, 50, 50, 50] {
+            let _ = simd.analyze_y_plane(&frame_luma(l), 250, 20.0);
+        }
+        // Subsequent hard cut to black must trigger at 2500ms (not misclassified as 5000ms fade)
+        let mut triggered_at_ms = None;
+        for tick in 1..=12 {
+            let res = simd.analyze_y_plane(&frame_luma(16), 250, 20.0);
+            if res.faults.contains(&FaultKind::VideoBlack) && triggered_at_ms.is_none() {
+                triggered_at_ms = Some(tick * 250);
+            }
+        }
+        assert_eq!(triggered_at_ms, Some(2500));
     }
 }

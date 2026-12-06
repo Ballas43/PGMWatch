@@ -411,18 +411,7 @@ impl LiveFfmpegReader {
                 .unwrap_or_default();
 
             if rgb.len() >= self.width * self.height * 3 {
-                let (yw, yh) = (self.width / 2, self.height / 2);
-                y_plane = vec![16u8; yw * yh];
-                for row in 0..yh {
-                    for col in 0..yw {
-                        let src_idx = ((row * 2) * self.width + (col * 2)) * 3;
-                        let r = rgb[src_idx] as f32;
-                        let g = rgb[src_idx + 1] as f32;
-                        let b = rgb[src_idx + 2] as f32;
-                        y_plane[row * yw + col] =
-                            (0.257 * r + 0.504 * g + 0.098 * b + 16.0).clamp(16.0, 235.0) as u8;
-                    }
-                }
+                y_plane = crate::video_simd::downsample_rgb_to_y_plane(&rgb, self.width, self.height);
                 if emit_thumb {
                     jpeg_b64 = encode_rgb_jpeg_b64(&rgb, self.width as u32, self.height as u32).ok();
                 }
@@ -529,6 +518,14 @@ impl LiveMediaReader {
             #[cfg(feature = "ffmpeg-ffi")]
             Self::Ffi(r) => r.has_ended(),
             Self::Cli(r) => r.has_ended(),
+        }
+    }
+
+    pub fn set_thumbnail_fps(&self, fps: f32) {
+        match self {
+            #[cfg(feature = "ffmpeg-ffi")]
+            Self::Ffi(r) => r.set_thumbnail_fps(fps),
+            Self::Cli(_) => {}
         }
     }
 

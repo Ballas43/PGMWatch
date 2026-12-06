@@ -68,6 +68,7 @@ impl ChannelAlertTracker {
         self.external_override = Some((state, reason_str.clone()));
         self.state = state;
         self.status_reason = Some(reason_str);
+        self.active_faults.clear();
         self.fault_started_at = None;
         self.healthy_since = None;
         self.acknowledged_until_clear = false;

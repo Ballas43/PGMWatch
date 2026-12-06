@@ -29,15 +29,17 @@ struct FfiTelemetryState {
     fps: f32,
     decode_ms: f32,
     last_audio_pts_ms: Option<i64>,
+    last_audio_pts_wall: Option<Instant>,
     last_video_pts_ms: Option<i64>,
+    last_video_pts_wall: Option<Instant>,
     audio_pts_tracker: PtsDiscontinuityTracker,
     video_pts_tracker: PtsDiscontinuityTracker,
     pts_drift_pending: bool,
-    corrupt_tracker: CorruptDecodeTracker,
+    audio_corrupt_tracker: CorruptDecodeTracker,
+    video_corrupt_tracker: CorruptDecodeTracker,
     corrupt_pending: bool,
     av_sync_ms: f32,
     av_sync_tracker: AvSyncTracker,
-    avg_qp: f32,
     bitrate: BitrateEstimator,
 }
 
@@ -49,15 +51,17 @@ impl FfiTelemetryState {
             fps: 0.0,
             decode_ms: 0.0,
             last_audio_pts_ms: None,
+            last_audio_pts_wall: None,
             last_video_pts_ms: None,
+            last_video_pts_wall: None,
             audio_pts_tracker: PtsDiscontinuityTracker::default(),
             video_pts_tracker: PtsDiscontinuityTracker::default(),
             pts_drift_pending: false,
-            corrupt_tracker: CorruptDecodeTracker::default(),
+            audio_corrupt_tracker: CorruptDecodeTracker::default(),
+            video_corrupt_tracker: CorruptDecodeTracker::default(),
             corrupt_pending: false,
             av_sync_ms: 0.0,
             av_sync_tracker: AvSyncTracker::new(split_av_pair),
-            avg_qp: 22.0,
             bitrate: BitrateEstimator::default(),
         }
     }
@@ -68,6 +72,7 @@ struct FfiSharedState {
     latest_rgb: Mutex<Vec<u8>>,
     rgb_seq: AtomicU64,
     last_consumed_rgb_seq: AtomicU64,
+    rgb_interval_ms: AtomicU64,
     packets: Mutex<VecDeque<CompressedPacket>>,
     video_codec_cfg: Mutex<Option<StreamCodecConfig>>,
     audio_codec_cfg: Mutex<Option<StreamCodecConfig>>,
@@ -105,6 +110,7 @@ impl FfiFfmpegReader {
             latest_rgb: Mutex::new(Vec::new()),
             rgb_seq: AtomicU64::new(0),
             last_consumed_rgb_seq: AtomicU64::new(0),
+            rgb_interval_ms: AtomicU64::new(240),
             packets: Mutex::new(VecDeque::with_capacity(MAX_PACKETS_QUEUED)),
             video_codec_cfg: Mutex::new(None),
             audio_codec_cfg: Mutex::new(None),
@@ -225,18 +231,7 @@ impl FfiFfmpegReader {
                 .map(|g| g.clone())
                 .unwrap_or_default();
             if rgb.len() >= self.width * self.height * 3 {
-                let (yw, yh) = (self.width / 2, self.height / 2);
-                y_plane = vec![16u8; yw * yh];
-                for row in 0..yh {
-                    for col in 0..yw {
-                        let src_idx = ((row * 2) * self.width + (col * 2)) * 3;
-                        let r = rgb[src_idx] as f32;
-                        let g = rgb[src_idx + 1] as f32;
-                        let b = rgb[src_idx + 2] as f32;
-                        y_plane[row * yw + col] =
-                            (0.257 * r + 0.504 * g + 0.098 * b + 16.0).clamp(16.0, 235.0) as u8;
-                    }
-                }
+                y_plane = crate::video_simd::downsample_rgb_to_y_plane(&rgb, self.width, self.height);
                 if emit_thumb {
                     jpeg_b64 = crate::video_simd::encode_rgb_jpeg_b64(
                         &rgb,
@@ -268,9 +263,7 @@ impl FfiFfmpegReader {
             let pts_jump = tel.pts_drift_pending;
             tel.pts_drift_pending = false;
 
-            let qp = if tel.avg_qp > 0.0 {
-                tel.avg_qp
-            } else if tel.width > 0 && tel.height > 0 && video_kbps > 1.0 {
+            let qp = if tel.width > 0 && tel.height > 0 && video_kbps > 1.0 {
                 estimate_qp_from_bpp(video_kbps, tel.width, tel.height, tel.fps.max(15.0))
             } else {
                 23.0
@@ -333,6 +326,12 @@ impl FfiFfmpegReader {
             video_codec_cfg,
             audio_codec_cfg,
         })
+    }
+    pub fn set_thumbnail_fps(&self, fps: f32) {
+        // Scale down GPU DMA readback + sws_scale when governor reduces thumbnail FPS on busy/low-spec
+        // machines, while keeping at least 2 fps (500ms) for reliable VideoBlack/VideoFrozen/VideoBlink QC.
+        let interval = (1000.0 / fps.max(0.2)).round().clamp(240.0, 500.0) as u64;
+        self.shared.rgb_interval_ms.store(interval, Ordering::Relaxed);
     }
 }
 
@@ -427,17 +426,27 @@ fn sync_split_av_peer(
     let Some(p) = raw_pts_ms.filter(|&v| v >= 0) else {
         return false;
     };
-    let peer_pts = if want_audio && !want_video {
-        shared.telemetry.lock().ok().and_then(|t| t.last_video_pts_ms)
+    let peer_info = if want_audio && !want_video {
+        shared
+            .telemetry
+            .lock()
+            .ok()
+            .and_then(|t| t.last_video_pts_ms.zip(t.last_video_pts_wall))
     } else if want_video && !want_audio {
-        shared.telemetry.lock().ok().and_then(|t| t.last_audio_pts_ms)
+        shared
+            .telemetry
+            .lock()
+            .ok()
+            .and_then(|t| t.last_audio_pts_ms.zip(t.last_audio_pts_wall))
     } else {
         None
     };
 
-    if let Some(peer) = peer_pts {
+    if let Some((peer, peer_wall)) = peer_info {
         let ahead = p.saturating_sub(peer);
-        if ahead > 80 && ahead < 30_000 {
+        // Only throttle when the peer track is actively advancing (updated within 1.5s).
+        // If the peer socket hit a transient CDN stall, never slow live audio below 1.0x.
+        if ahead > 80 && ahead < 30_000 && peer_wall.elapsed() < Duration::from_millis(1_500) {
             let sleep_ms = if ahead > 500 { 25 } else { 15 };
             thread::sleep(Duration::from_millis(sleep_ms));
             return false;
@@ -472,21 +481,14 @@ fn spawn_demux_worker(
     threads.push(thread::spawn(move || {
         demux::run_demux_loop(sh, task, tx);
     }));
-    match rx.recv_timeout(Duration::from_secs(6)) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => {
-            stop_flag.store(true, Ordering::Release);
-            for h in threads.drain(..) {
-                let _ = h.join();
-            }
-            anyhow::bail!("FFI {label} open failed: {e}");
-        }
-        Err(_) => {
-            stop_flag.store(true, Ordering::Release);
-            for h in threads.drain(..) {
-                let _ = h.join();
-            }
-            anyhow::bail!("FFI {label} open timed out");
-        }
+    let err_msg = match rx.recv_timeout(Duration::from_secs(6)) {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(e)) => format!("FFI {label} open failed: {e}"),
+        Err(_) => format!("FFI {label} open timed out"),
+    };
+    stop_flag.store(true, Ordering::Release);
+    for h in threads.drain(..) {
+        let _ = h.join();
     }
+    anyhow::bail!("{err_msg}");
 }
