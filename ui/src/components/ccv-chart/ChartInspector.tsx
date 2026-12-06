@@ -1,8 +1,41 @@
-import { useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { Check, Copy, Pin, X } from "lucide-react";
 import { GridPoint } from "../../types";
 import { formatLocalHm } from "../../utils/time";
 import { ChartSeries, MatchBand, RangeSummary } from "./chartUtils";
+
+function SeriesRow({
+  color,
+  label,
+  hidden,
+  sansLabel,
+  children,
+}: {
+  color: string;
+  label: string;
+  hidden: boolean;
+  sansLabel?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={`flex items-center justify-between gap-2 text-[11px] ${
+        hidden ? "opacity-45" : ""
+      }`}
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span
+          className="inline-block h-2 w-2 shrink-0 rounded-full"
+          style={{ backgroundColor: color }}
+        />
+        <span className={`truncate ${sansLabel ? "font-sans " : ""}text-[var(--text-secondary)]`}>
+          {label}
+        </span>
+      </span>
+      <span className="shrink-0 text-[var(--text-primary)]">{children}</span>
+    </div>
+  );
+}
 
 interface ChartInspectorProps {
   activePoint: GridPoint;
@@ -80,26 +113,10 @@ export function ChartInspector({
                 ? (row.value / activePoint.combined_ccv) * 100
                 : 0;
             return (
-              <div
-                key={row.id}
-                className={`flex items-center justify-between gap-2 text-[11px] ${
-                  row.hidden ? "opacity-45" : ""
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span
-                    className="inline-block h-2 w-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: row.color }}
-                  />
-                  <span className="truncate text-[var(--text-secondary)]">{row.label}</span>
-                </span>
-                <span className="shrink-0 text-[var(--text-primary)]">
-                  {row.value.toLocaleString()}{" "}
-                  <span className="text-[10px] text-[var(--text-muted)]">
-                    ({pct.toFixed(0)}%)
-                  </span>
-                </span>
-              </div>
+              <SeriesRow key={row.id} color={row.color} label={row.label} hidden={row.hidden}>
+                {row.value.toLocaleString()}{" "}
+                <span className="text-[10px] text-[var(--text-muted)]">({pct.toFixed(0)}%)</span>
+              </SeriesRow>
             );
           })}
         </div>
@@ -125,6 +142,15 @@ interface RangeInspectorProps {
 
 export function RangeInspector({ summary, hiddenIds, onClear }: RangeInspectorProps) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopy = () => {
     const lines = [
@@ -137,9 +163,20 @@ export function RangeInspector({ summary, hiddenIds, onClear }: RangeInspectorPr
           `  - ${s.label}: Peak ${s.peak.toLocaleString()} | Avg ${s.avg.toLocaleString()} | HW ${s.hoursWatched.toFixed(1)}`
       ),
     ];
-    void navigator.clipboard?.writeText(lines.join("\n"));
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+    if (!navigator.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(lines.join("\n"))
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          copyTimerRef.current = null;
+        }, 2000);
+      })
+      .catch(() => {});
   };
 
   return (
@@ -205,26 +242,18 @@ export function RangeInspector({ summary, hiddenIds, onClear }: RangeInspectorPr
       {summary.seriesStats.length > 0 && (
         <div className="mt-2.5 grid grid-cols-1 gap-x-4 gap-y-1.5 border-t border-[var(--border-hairline)]/50 pt-2 font-mono-tabular sm:grid-cols-2 xl:grid-cols-3">
           {summary.seriesStats.map((row) => (
-            <div
+            <SeriesRow
               key={row.id}
-              className={`flex items-center justify-between gap-2 text-[11px] ${
-                hiddenIds[row.id] ? "opacity-45" : ""
-              }`}
+              color={row.color}
+              label={row.label}
+              hidden={Boolean(hiddenIds[row.id])}
+              sansLabel
             >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span
-                  className="inline-block h-2 w-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: row.color }}
-                />
-                <span className="truncate font-sans text-[var(--text-secondary)]">{row.label}</span>
+              {row.peak.toLocaleString()}
+              <span className="ml-1 text-[10px] text-[var(--text-muted)]">
+                avg {row.avg.toLocaleString()} · {row.hoursWatched.toFixed(1)}h
               </span>
-              <span className="shrink-0 text-[var(--text-primary)]">
-                {row.peak.toLocaleString()}
-                <span className="ml-1 text-[10px] text-[var(--text-muted)]">
-                  avg {row.avg.toLocaleString()} · {row.hoursWatched.toFixed(1)}h
-                </span>
-              </span>
-            </div>
+            </SeriesRow>
           ))}
         </div>
       )}

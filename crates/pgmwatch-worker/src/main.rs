@@ -238,6 +238,10 @@ async fn main() -> anyhow::Result<()> {
                                     last_rx_kbps = 0.0;
                                     bitrate_tracker.reset();
                                     simd.reset();
+                                    dsp.reset_transient_state();
+                                    if let Some(ref r) = live_reader {
+                                        r.set_thumbnail_fps(thumb_fps);
+                                    }
                                     last_video_tel = VideoTelemetry::default();
                                     last_video_faults.clear();
                                     last_batch_faults.clear();
@@ -251,6 +255,9 @@ async fn main() -> anyhow::Result<()> {
                                 }
                                 SupervisorToWorker::SetThumbnailFps { fps } => {
                                     thumb_fps = fps.max(0.2);
+                                    if let Some(ref r) = live_reader {
+                                        r.set_thumbnail_fps(thumb_fps);
+                                    }
                                 }
                                 SupervisorToWorker::SetPfl { enabled } => {
                                     tracing::debug!(channel_id = %args.channel_id, enabled, "Worker applied SetPfl");

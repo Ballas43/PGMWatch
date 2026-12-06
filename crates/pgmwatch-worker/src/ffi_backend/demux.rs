@@ -403,12 +403,13 @@ pub(super) fn run_demux_loop(
 
             // Count ALL downloaded packet bytes (including undecoded video packets on muxed LIGHT
             // streams like TikTok/FLV) so per-channel rx_kbps reflects actual network consumption.
+            // Pass `None` for pts_ms so foreign stream timelines never trip audio PTS-jump resets.
             if pkt_size > 0
                 && !is_video_pkt
                 && !is_audio_pkt
                 && let Ok(mut tel) = shared.telemetry.lock()
             {
-                tel.bitrate.push(Instant::now(), raw_pts_ms, pkt_size, false);
+                tel.bitrate.push(Instant::now(), None, pkt_size, false);
             }
 
             if is_video_pkt || is_audio_pkt {
@@ -476,7 +477,7 @@ pub(super) fn run_demux_loop(
                 if send_rc < 0
                     && send_rc != ff::AVERROR(ff::EAGAIN)
                     && let Ok(mut tel) = shared.telemetry.lock()
-                    && tel.corrupt_tracker.record_error(Instant::now())
+                    && tel.audio_corrupt_tracker.record_error(Instant::now())
                 {
                     tel.corrupt_pending = true;
                 }
@@ -487,23 +488,26 @@ pub(super) fn run_demux_loop(
                     }
                     let aframe_corrupt = ((*aframe_guard.0).flags & ff::AV_FRAME_FLAG_CORRUPT) != 0
                         || (*aframe_guard.0).decode_error_flags != 0;
-                    if aframe_corrupt
-                        && let Ok(mut tel) = shared.telemetry.lock()
-                        && tel.corrupt_tracker.record_error(Instant::now())
-                    {
-                        tel.corrupt_pending = true;
-                    }
-
                     let aframe_ts = if (*aframe_guard.0).pts != ff::AV_NOPTS_VALUE {
                         (*aframe_guard.0).pts
                     } else {
                         (*aframe_guard.0).pkt_dts
                     };
-                    if let Some(ap_ms) = ts_to_ms(aframe_ts, audio_tb)
-                        && let Ok(mut tel) = shared.telemetry.lock()
-                    {
-                        tel.last_audio_pts_ms = Some(ap_ms);
-                        tel.av_sync_ms = tel.av_sync_tracker.push_audio(ap_ms, Instant::now());
+                    let ap_ms_opt = ts_to_ms(aframe_ts, audio_tb);
+                    if let Ok(mut tel) = shared.telemetry.lock() {
+                        let now = Instant::now();
+                        if aframe_corrupt {
+                            if tel.audio_corrupt_tracker.record_error(now) {
+                                tel.corrupt_pending = true;
+                            }
+                        } else {
+                            tel.audio_corrupt_tracker.record_ok(now);
+                        }
+                        if let Some(ap_ms) = ap_ms_opt {
+                            tel.last_audio_pts_ms = Some(ap_ms);
+                            tel.last_audio_pts_wall = Some(now);
+                            tel.av_sync_ms = tel.av_sync_tracker.push_audio(ap_ms, now);
+                        }
                     }
 
                     let cur_rate = (*aframe_guard.0).sample_rate.max(8000);
@@ -593,7 +597,7 @@ pub(super) fn run_demux_loop(
                 let send_rc = ff::avcodec_send_packet(vctx_guard.0, pkt_guard.0);
                 if send_rc < 0 && send_rc != ff::AVERROR(ff::EAGAIN) {
                     if let Ok(mut tel) = shared.telemetry.lock()
-                        && tel.corrupt_tracker.record_error(Instant::now())
+                        && tel.video_corrupt_tracker.record_error(Instant::now())
                     {
                         tel.corrupt_pending = true;
                     }
@@ -608,13 +612,15 @@ pub(super) fn run_demux_loop(
                         break;
                     }
 
-                    let need_rgb = !rgb_buf.is_empty()
-                        && last_thumb_push.elapsed() >= Duration::from_millis(240);
+                    let rgb_interval = Duration::from_millis(
+                        shared.rgb_interval_ms.load(Ordering::Relaxed).clamp(240, 500),
+                    );
+                    let need_rgb = !rgb_buf.is_empty() && last_thumb_push.elapsed() >= rgb_interval;
                     let mut src_frame = vframe_guard.0;
                     if (*vframe_guard.0).format == ff::AVPixelFormat::AV_PIX_FMT_D3D11 as c_int {
                         // Only transfer GPU VRAM -> CPU RAM on the first frame (to verify D3D11VA
                         // surface health) and when a thumbnail/SIMD analysis frame is actually due
-                        // (~4 fps instead of 60 fps, cutting PCIe DMA readback by ~93%).
+                        // (2-4 fps instead of 60 fps, cutting PCIe DMA readback by ~93-97%).
                         if need_rgb || frames_decoded_hw == 0 {
                             let xfer =
                                 ff::av_hwframe_transfer_data(swframe_guard.0, vframe_guard.0, 0);
@@ -622,15 +628,8 @@ pub(super) fn run_demux_loop(
                                 hw_fail_streak += 1;
                                 ff::av_frame_unref(vframe_guard.0);
                                 if hw_fail_streak >= 3 {
-                                    shared.gpu_fault_pending.store(true, Ordering::Release);
-                                    shared.hw_accelerated.store(false, Ordering::Release);
-                                    if let Some((sw_ctx, _)) =
-                                        open_video_ctx(st, false, ptr::null_mut())
-                                    {
-                                        vctx_guard = CodecGuard(sw_ctx);
-                                        hw_active = false;
-                                    }
-                                    hw_fail_streak = 0;
+                                    // Break to shared post-loop D3D11VA -> SW fallback handler.
+                                    break;
                                 }
                                 continue;
                             }
@@ -655,6 +654,7 @@ pub(super) fn run_demux_loop(
                     let vpts_ms = ts_to_ms(vframe_ts, video_tb);
 
                     if let Ok(mut tel) = shared.telemetry.lock() {
+                        let now = Instant::now();
                         tel.decode_ms = if tel.decode_ms <= 0.01 {
                             dec_ms
                         } else {
@@ -662,16 +662,16 @@ pub(super) fn run_demux_loop(
                         };
                         if let Some(vp_ms) = vpts_ms {
                             tel.last_video_pts_ms = Some(vp_ms);
-                            tel.av_sync_ms = tel.av_sync_tracker.push_video(vp_ms, Instant::now());
+                            tel.last_video_pts_wall = Some(now);
+                            tel.av_sync_ms = tel.av_sync_tracker.push_video(vp_ms, now);
                         }
                         if frame_corrupt {
-                            if tel.corrupt_tracker.record_error(Instant::now()) {
+                            if tel.video_corrupt_tracker.record_error(now) {
                                 tel.corrupt_pending = true;
                             }
                         } else {
-                            tel.corrupt_tracker.record_ok();
+                            tel.video_corrupt_tracker.record_ok(now);
                         }
-                        tel.avg_qp = 0.0;
                     }
 
                     if need_rgb {
@@ -691,7 +691,7 @@ pub(super) fn run_demux_loop(
                                     thumb_w as c_int,
                                     thumb_h as c_int,
                                     ff::AVPixelFormat::AV_PIX_FMT_RGB24,
-                                    ff::SwsFlags::SWS_BILINEAR as c_int,
+                                    ff::SwsFlags::SWS_FAST_BILINEAR as c_int,
                                     ptr::null_mut(),
                                     ptr::null_mut(),
                                     ptr::null(),

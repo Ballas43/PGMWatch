@@ -106,15 +106,9 @@ impl AudioDspAnalyzer {
         self.lufs_bad_ms = 0;
     }
 
-    /// Reset all audio metrics (integrated LUFS, short-term LUFS, true peak hold, hum, and fault timers).
-    pub fn reset_average_lufs(&mut self) {
-        if let Ok(fresh) = EbuR128::new(
-            CANONICAL_CHANNELS,
-            CANONICAL_SAMPLE_RATE,
-            Mode::I | Mode::S | Mode::TRUE_PEAK,
-        ) {
-            self.ebur = fresh;
-        }
+    /// Reset transient audio fault timers, sliding windows, hum buffer, and wrong-bus history
+    /// (called on stream reconnect/URL re-resolution so pre-reconnect state never leaks).
+    pub fn reset_transient_state(&mut self) {
         self.hum_decim_ring.clear();
         self.hum_decim_acc = 0.0;
         self.hum_decim_cnt = 0;
@@ -141,6 +135,18 @@ impl AudioDspAnalyzer {
         self.last_hum_freq = None;
         self.last_hum_peak_db = 0.0;
         self.decayed_true_peak_dbtp = -96.0;
+    }
+
+    /// Reset all audio metrics (integrated LUFS, short-term LUFS, true peak hold, hum, and fault timers).
+    pub fn reset_average_lufs(&mut self) {
+        if let Ok(fresh) = EbuR128::new(
+            CANONICAL_CHANNELS,
+            CANONICAL_SAMPLE_RATE,
+            Mode::I | Mode::S | Mode::TRUE_PEAK,
+        ) {
+            self.ebur = fresh;
+        }
+        self.reset_transient_state();
     }
 
     /// Analyze interleaved 48 kHz Stereo F32LE frames and return telemetry + triggered faults.
@@ -273,14 +279,7 @@ impl AudioDspAnalyzer {
         let severe_clip = instant_true_peak_dbtp >= 1.0 || max_consec_clip >= 8;
         if mild_clip || severe_clip {
             let clip_now_ms = self.audio_elapsed_ms.saturating_add(block_ms);
-            while let Some(&ts) = self.recent_clip_events_ms.front() {
-                if clip_now_ms.saturating_sub(ts) > 5_000 {
-                    self.recent_clip_events_ms.pop_front();
-                } else {
-                    break;
-                }
-            }
-            self.recent_clip_events_ms.push_back(clip_now_ms);
+            crate::video_simd::prune_and_push_window(&mut self.recent_clip_events_ms, clip_now_ms, 5_000);
             if severe_clip || self.recent_clip_events_ms.len() >= 3 {
                 faults.push(FaultKind::AudioClipping);
             }
@@ -335,15 +334,11 @@ impl AudioDspAnalyzer {
                     && self.micro_dropout_pre_dbfs > -42.0
                     && sub_dbfs > -42.0
                 {
-                    let now_ms = self.audio_elapsed_ms;
-                    while let Some(&ts) = self.recent_micro_dropouts_ms.front() {
-                        if now_ms.saturating_sub(ts) > 15_000 {
-                            self.recent_micro_dropouts_ms.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                    self.recent_micro_dropouts_ms.push_back(now_ms);
+                    crate::video_simd::prune_and_push_window(
+                        &mut self.recent_micro_dropouts_ms,
+                        self.audio_elapsed_ms,
+                        15_000,
+                    );
 
                     let severe_mid_program = self.micro_dropout_ms >= 120
                         && self.micro_dropout_pre_dbfs > -32.0
@@ -375,10 +370,15 @@ impl AudioDspAnalyzer {
         }
 
         // Phase inversion check: < -0.5 for 4s (rejects wide stereo synth/reverb dips around -0.25
-        // while catching genuine flipped-polarity L/R wiring at -0.7..-1.0).
-        if phase_correlation < -0.5 && combined_dbfs > -50.0 {
-            self.phase_inv_ms += block_ms;
-        } else {
+        // while catching genuine flipped-polarity L/R wiring at -0.7..-1.0). Hold timer across brief
+        // natural speech pauses (<2s silence) so caster pauses don't endlessly reset detection.
+        if combined_dbfs > -50.0 {
+            if phase_correlation < -0.5 {
+                self.phase_inv_ms += block_ms;
+            } else {
+                self.phase_inv_ms = 0;
+            }
+        } else if self.dead_air_ms >= 2_000 {
             self.phase_inv_ms = 0;
         }
         if self.phase_inv_ms >= 4_000 {
@@ -549,36 +549,36 @@ fn linear_to_dbfs(val: f64) -> f32 {
     }
 }
 
-fn pearson_slice(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len()) as f32;
+fn slice_stats(xs: &[f32]) -> Option<(f32, f32)> {
+    let n = xs.len() as f32;
     if n < 2.0 {
-        return 1.0;
+        return None;
     }
-    let mean_a = a.iter().sum::<f32>() / n;
-    let mean_b = b.iter().sum::<f32>() / n;
-    let mut num = 0.0f32;
-    let mut da = 0.0f32;
-    let mut db = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let vx = x - mean_a;
-        let vy = y - mean_b;
-        num += vx * vy;
-        da += vx * vx;
-        db += vy * vy;
+    let mean = xs.iter().sum::<f32>() / n;
+    let mut var_sum = 0.0f32;
+    for &x in xs {
+        let d = x - mean;
+        var_sum += d * d;
     }
-    let std_a = (da / n).sqrt();
-    let std_b = (db / n).sqrt();
-    // Require >=0.7 dB loudness standard deviation (~2.4 dB peak-to-peak) on both signals so
-    // flat/heavily-compressed BGM beds or constant crowd noise don't collapse Pearson r to ~0.
-    if std_a < 0.7 || std_b < 0.7 {
-        return 1.0;
+    let std = (var_sum / n).sqrt();
+    // Require >=0.7 dB loudness standard deviation (~2.4 dB peak-to-peak) so flat/heavily-compressed
+    // BGM beds or constant crowd noise don't collapse Pearson r to ~0.
+    if std < 0.7 {
+        return None;
     }
+    Some((mean, var_sum))
+}
+
+fn pearson_with_stats(a: &[f32], mean_a: f32, da: f32, b: &[f32], mean_b: f32, db: f32) -> f32 {
     let denom = (da * db).sqrt();
     if denom < 1e-6 {
-        1.0
-    } else {
-        (num / denom).clamp(-1.0, 1.0)
+        return 1.0;
     }
+    let mut num = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        num += (x - mean_a) * (y - mean_b);
+    }
+    (num / denom).clamp(-1.0, 1.0)
 }
 
 fn max_lag_pearson_corr(
@@ -593,12 +593,25 @@ fn max_lag_pearson_corr(
     if len < window {
         return 1.0;
     }
+    let cur_m = &m[len - window..len];
+    let cur_s = &s[len - window..len];
+    let (Some((mean_cm, d_cm)), Some((mean_cs, d_cs))) = (slice_stats(cur_m), slice_stats(cur_s))
+    else {
+        // Current window is flat/compressed on at least one stream -> suppress WrongBusAudio.
+        return 1.0;
+    };
+
     let avail_lag = (len - window).min(max_lag);
-    let mut best = pearson_slice(&m[len - window..len], &s[len - window..len]);
+    let mut best = pearson_with_stats(cur_m, mean_cm, d_cm, cur_s, mean_cs, d_cs);
     for lag in 1..=avail_lag {
-        let lead_corr = pearson_slice(&m[len - window - lag..len - lag], &s[len - window..len]);
-        let trail_corr = pearson_slice(&m[len - window..len], &s[len - window - lag..len - lag]);
-        best = best.max(lead_corr).max(trail_corr);
+        let lag_m = &m[len - window - lag..len - lag];
+        if let Some((mean_lm, d_lm)) = slice_stats(lag_m) {
+            best = best.max(pearson_with_stats(lag_m, mean_lm, d_lm, cur_s, mean_cs, d_cs));
+        }
+        let lag_s = &s[len - window - lag..len - lag];
+        if let Some((mean_ls, d_ls)) = slice_stats(lag_s) {
+            best = best.max(pearson_with_stats(cur_m, mean_cm, d_cm, lag_s, mean_ls, d_ls));
+        }
     }
     best
 }
@@ -971,22 +984,31 @@ mod tests {
     fn test_wrong_bus_ignores_flat_compressed_bgm() {
         // Flat BGM oscillating by +-0.3 dB (std < 1.2 dB) with tiny uncorrelated AAC jitter
         // must return 1.0 (inconclusive) instead of collapsing Pearson r to ~0.
-        let flat_master: Vec<f32> = (0..30)
+        let mut flat_master: VecDeque<f32> = (0..30)
             .map(|i| -14.0 + if i % 2 == 0 { 0.3 } else { -0.3 })
             .collect();
-        let flat_restream: Vec<f32> = (0..30)
+        let mut flat_restream: VecDeque<f32> = (0..30)
             .map(|i| -14.1 + if i % 3 == 0 { 0.25 } else { -0.25 })
             .collect();
-        assert_eq!(pearson_slice(&flat_master, &flat_restream), 1.0);
+        assert_eq!(max_lag_pearson_corr(&mut flat_master, &mut flat_restream, 30, 60), 1.0);
 
-        // Dynamic commentary (+-6 dB swings) on two completely different feeds must still score low.
-        let dyn_master: Vec<f32> = (0..30)
-            .map(|i| -16.0 + 6.0 * (i as f32 * 0.4).sin())
-            .collect();
-        let dyn_wrong: Vec<f32> = (0..30)
-            .map(|i| -16.0 - 6.0 * (i as f32 * 0.4).sin())
-            .collect();
-        assert!(pearson_slice(&dyn_master, &dyn_wrong) < -0.8);
+        // Dynamic commentary on two completely different feeds (rising vs falling ramp) preceded
+        // by a 30-sample flat intro must NOT be poisoned to 1.0 by the historical flat slice.
+        let mut hist_master: VecDeque<f32> = VecDeque::with_capacity(60);
+        let mut hist_wrong: VecDeque<f32> = VecDeque::with_capacity(60);
+        for _ in 0..30 {
+            hist_master.push_back(-24.0);
+            hist_wrong.push_back(-9.0);
+        }
+        for i in 0..30 {
+            hist_master.push_back(-24.0 + i as f32 * 0.5);
+            hist_wrong.push_back(-9.0 - i as f32 * 0.5);
+        }
+        let corr = max_lag_pearson_corr(&mut hist_master, &mut hist_wrong, 30, 30);
+        assert!(
+            corr < 0.15,
+            "Historical flat slice must not poison max_lag_pearson_corr to 1.0, got {corr}"
+        );
     }
 
     #[test]
@@ -1009,20 +1031,23 @@ mod tests {
             );
         }
 
-        // True inverted polarity (L = -R, correlation = -1.0) for 4s MUST trigger
+        // True inverted polarity (L = -R, correlation = -1.0) with a brief 0.5s speech pause in
+        // the middle MUST still accumulate to 4s and trigger AudioPhaseInversion.
         let mut inverted = Vec::with_capacity(48_000 * 2);
         for i in 0..48_000 {
             let s = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0)).sin();
             inverted.push(s);
             inverted.push(-s);
         }
-        let mut triggered = false;
-        for _ in 0..4 {
-            let (_, faults) = dsp.process_f32_interleaved(&inverted, None);
-            if faults.contains(&FaultKind::AudioPhaseInversion) {
-                triggered = true;
-            }
-        }
-        assert!(triggered, "True inverted polarity for 4s must trigger AudioPhaseInversion");
+        let brief_pause = vec![0.0f32; 24_000 * 2]; // 0.5s silence
+        let _ = dsp.process_f32_interleaved(&inverted, None);
+        let _ = dsp.process_f32_interleaved(&inverted, None);
+        let _ = dsp.process_f32_interleaved(&brief_pause, None);
+        let _ = dsp.process_f32_interleaved(&inverted, None);
+        let (_, faults) = dsp.process_f32_interleaved(&inverted, None);
+        assert!(
+            faults.contains(&FaultKind::AudioPhaseInversion),
+            "True inverted polarity across brief speech pause must trigger AudioPhaseInversion"
+        );
     }
 }
