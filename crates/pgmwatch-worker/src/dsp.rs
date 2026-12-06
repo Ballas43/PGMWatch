@@ -29,6 +29,7 @@ pub struct AudioDspAnalyzer {
     micro_dropout_pre_dbfs: f32,
     recent_active_dbfs: f32,
     recent_micro_dropouts_ms: VecDeque<u64>,
+    recent_clip_events_ms: VecDeque<u64>,
     missing_channel_ms: u64,
     phase_inv_ms: u64,
     hum_ms: u64,
@@ -77,6 +78,7 @@ impl AudioDspAnalyzer {
             micro_dropout_pre_dbfs: -96.0,
             recent_active_dbfs: -96.0,
             recent_micro_dropouts_ms: VecDeque::with_capacity(8),
+            recent_clip_events_ms: VecDeque::with_capacity(8),
             missing_channel_ms: 0,
             phase_inv_ms: 0,
             hum_ms: 0,
@@ -125,6 +127,7 @@ impl AudioDspAnalyzer {
         self.micro_dropout_pre_dbfs = -96.0;
         self.recent_active_dbfs = -96.0;
         self.recent_micro_dropouts_ms.clear();
+        self.recent_clip_events_ms.clear();
         self.missing_channel_ms = 0;
         self.phase_inv_ms = 0;
         self.hum_ms = 0;
@@ -262,9 +265,25 @@ impl AudioDspAnalyzer {
 
         let mut faults = Vec::new();
 
-        // Digital clipping check: instantaneous True Peak >= -0.1 dBTP or >=3 consecutive clipped samples
-        if instant_true_peak_dbtp >= -0.1 || max_consec_clip >= 3 {
-            faults.push(FaultKind::AudioClipping);
+        // Windowed digital clipping detector:
+        // Isolated 1-2ms AAC/Opus inter-sample overshoots (>= -0.1 dBTP) happen on properly limited
+        // broadcast masters. Require >=3 clip events within 5s, OR a single severe hard-clip
+        // (>= +1.0 dBTP or >=8 consecutive flat-topped full-scale samples).
+        let mild_clip = instant_true_peak_dbtp >= -0.1 || max_consec_clip >= 3;
+        let severe_clip = instant_true_peak_dbtp >= 1.0 || max_consec_clip >= 8;
+        if mild_clip || severe_clip {
+            let clip_now_ms = self.audio_elapsed_ms.saturating_add(block_ms);
+            while let Some(&ts) = self.recent_clip_events_ms.front() {
+                if clip_now_ms.saturating_sub(ts) > 5_000 {
+                    self.recent_clip_events_ms.pop_front();
+                } else {
+                    break;
+                }
+            }
+            self.recent_clip_events_ms.push_back(clip_now_ms);
+            if severe_clip || self.recent_clip_events_ms.len() >= 3 {
+                faults.push(FaultKind::AudioClipping);
+            }
         }
 
         // Dead air (< -65 dBFS for 5s)
@@ -355,13 +374,14 @@ impl AudioDspAnalyzer {
             faults.push(FaultKind::AudioMissingChannel);
         }
 
-        // Phase inversion check: < -0.2 for 3s
-        if phase_correlation < -0.2 && combined_dbfs > -50.0 {
+        // Phase inversion check: < -0.5 for 4s (rejects wide stereo synth/reverb dips around -0.25
+        // while catching genuine flipped-polarity L/R wiring at -0.7..-1.0).
+        if phase_correlation < -0.5 && combined_dbfs > -50.0 {
             self.phase_inv_ms += block_ms;
         } else {
             self.phase_inv_ms = 0;
         }
-        if self.phase_inv_ms >= 3000 {
+        if self.phase_inv_ms >= 4_000 {
             faults.push(FaultKind::AudioPhaseInversion);
         }
 
@@ -546,6 +566,13 @@ fn pearson_slice(a: &[f32], b: &[f32]) -> f32 {
         da += vx * vx;
         db += vy * vy;
     }
+    let std_a = (da / n).sqrt();
+    let std_b = (db / n).sqrt();
+    // Require >=0.7 dB loudness standard deviation (~2.4 dB peak-to-peak) on both signals so
+    // flat/heavily-compressed BGM beds or constant crowd noise don't collapse Pearson r to ~0.
+    if std_a < 0.7 || std_b < 0.7 {
+        return 1.0;
+    }
     let denom = (da * db).sqrt();
     if denom < 1e-6 {
         1.0
@@ -592,7 +619,8 @@ mod tests {
         assert!(faults.contains(&FaultKind::AudioDeadAir));
 
         let mut clip_buf = vec![0.2f32; 4800 * 2];
-        clip_buf[..10].fill(1.0);
+        // 8 consecutive full-scale stereo frames (16 floats) = severe hard flat-top clip
+        clip_buf[..16].fill(1.0);
         let (_, clip_faults) = dsp.process_f32_interleaved(&clip_buf, None);
         assert!(clip_faults.contains(&FaultKind::AudioClipping));
     }
@@ -825,6 +853,14 @@ mod tests {
             loud.push(s);
             loud.push(s);
         }
+        // Single isolated 0 dBFS overshoot block must NOT trigger (AAC inter-sample overshoot guard);
+        // 3 clipping blocks within 5s MUST trigger AudioClipping.
+        let (_, faults_1) = dsp.process_f32_interleaved(&loud, None);
+        assert!(
+            !faults_1.contains(&FaultKind::AudioClipping),
+            "Single isolated 0 dBTP block must not false-alarm AudioClipping"
+        );
+        let (_, _) = dsp.process_f32_interleaved(&loud, None);
         let (tel_loud, faults_loud) = dsp.process_f32_interleaved(&loud, None);
         assert!(
             tel_loud.true_peak_dbtp >= -0.5,
@@ -929,5 +965,64 @@ mod tests {
             f_back.contains(&FaultKind::AudioMicroSilence),
             "Abrupt 200ms digital-zero dropout mid-program must trigger AudioMicroSilence"
         );
+    }
+
+    #[test]
+    fn test_wrong_bus_ignores_flat_compressed_bgm() {
+        // Flat BGM oscillating by +-0.3 dB (std < 1.2 dB) with tiny uncorrelated AAC jitter
+        // must return 1.0 (inconclusive) instead of collapsing Pearson r to ~0.
+        let flat_master: Vec<f32> = (0..30)
+            .map(|i| -14.0 + if i % 2 == 0 { 0.3 } else { -0.3 })
+            .collect();
+        let flat_restream: Vec<f32> = (0..30)
+            .map(|i| -14.1 + if i % 3 == 0 { 0.25 } else { -0.25 })
+            .collect();
+        assert_eq!(pearson_slice(&flat_master, &flat_restream), 1.0);
+
+        // Dynamic commentary (+-6 dB swings) on two completely different feeds must still score low.
+        let dyn_master: Vec<f32> = (0..30)
+            .map(|i| -16.0 + 6.0 * (i as f32 * 0.4).sin())
+            .collect();
+        let dyn_wrong: Vec<f32> = (0..30)
+            .map(|i| -16.0 - 6.0 * (i as f32 * 0.4).sin())
+            .collect();
+        assert!(pearson_slice(&dyn_master, &dyn_wrong) < -0.8);
+    }
+
+    #[test]
+    fn test_phase_inversion_ignores_mild_wide_stereo_and_catches_flipped_polarity() {
+        let mut dsp = AudioDspAnalyzer::new(Platform::Youtube).unwrap();
+        // Mildly wide stereo (phase correlation ~ -0.3) for 5s must NOT trigger
+        let mut wide = Vec::with_capacity(48_000 * 2);
+        for i in 0..48_000 {
+            let t = i as f32 / 48_000.0;
+            let l = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            let r = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t + 1.88).sin(); // cos(1.88) ≈ -0.30
+            wide.push(l);
+            wide.push(r);
+        }
+        for _ in 0..5 {
+            let (_, faults) = dsp.process_f32_interleaved(&wide, None);
+            assert!(
+                !faults.contains(&FaultKind::AudioPhaseInversion),
+                "Mild wide stereo (-0.3 correlation) must not trigger AudioPhaseInversion"
+            );
+        }
+
+        // True inverted polarity (L = -R, correlation = -1.0) for 4s MUST trigger
+        let mut inverted = Vec::with_capacity(48_000 * 2);
+        for i in 0..48_000 {
+            let s = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0)).sin();
+            inverted.push(s);
+            inverted.push(-s);
+        }
+        let mut triggered = false;
+        for _ in 0..4 {
+            let (_, faults) = dsp.process_f32_interleaved(&inverted, None);
+            if faults.contains(&FaultKind::AudioPhaseInversion) {
+                triggered = true;
+            }
+        }
+        assert!(triggered, "True inverted polarity for 4s must trigger AudioPhaseInversion");
     }
 }

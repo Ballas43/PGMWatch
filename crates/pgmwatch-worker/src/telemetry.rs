@@ -351,6 +351,53 @@ impl PtsDiscontinuityTracker {
     }
 }
 
+/// Sliding-window burst tracker for decoder errors (`AV_FRAME_FLAG_CORRUPT`, `decode_error_flags`,
+/// or `avcodec_send_packet < 0`). Ignores the first 2s after stream open/reconnect (initial non-IDR
+/// warmup) and isolated 1-2 frame HLS/DASH ABR splice glitches; fires only on sustained corruption
+/// (>=4 corrupt packets/frames within 10s, or >=3 consecutive errors).
+pub(crate) struct CorruptDecodeTracker {
+    started_at: Instant,
+    recent_errors: VecDeque<Instant>,
+    consecutive_errors: u32,
+}
+
+impl Default for CorruptDecodeTracker {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+impl CorruptDecodeTracker {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            started_at: now,
+            recent_errors: VecDeque::with_capacity(8),
+            consecutive_errors: 0,
+        }
+    }
+
+    pub(crate) fn record_ok(&mut self) {
+        self.consecutive_errors = 0;
+    }
+
+    pub(crate) fn record_error(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.started_at) < Duration::from_secs(2) {
+            return false;
+        }
+        let window = Duration::from_secs(10);
+        while let Some(&t) = self.recent_errors.front() {
+            if now.saturating_duration_since(t) > window {
+                self.recent_errors.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.recent_errors.push_back(now);
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        self.recent_errors.len() >= 4 || self.consecutive_errors >= 3
+    }
+}
+
 #[cfg(test)]
 pub fn detect_pts_jump(prev_pts_ms: Option<i64>, curr_pts_ms: i64) -> bool {
     let Some(prev) = prev_pts_ms else {
@@ -596,5 +643,38 @@ mod tests {
             recovered.abs() < 1.0,
             "split-DASH must recover to 0ms once both tracks resume, got {recovered}"
         );
+    }
+
+    #[test]
+    fn corrupt_decode_tracker_ignores_warmup_and_isolated_glitches() {
+        let t0 = Instant::now();
+        let mut tracker = CorruptDecodeTracker::new(t0);
+
+        // First 2s after stream open/reconnect must be ignored (non-IDR warmup)
+        for ms in [100u64, 300, 600, 900, 1500] {
+            assert!(
+                !tracker.record_error(t0 + Duration::from_millis(ms)),
+                "Warmup decode error at {ms}ms must be ignored"
+            );
+        }
+
+        // Isolated 1-2 frame splice glitch after warmup must not fire
+        assert!(!tracker.record_error(t0 + Duration::from_secs(3)));
+        tracker.record_ok();
+        assert!(!tracker.record_error(t0 + Duration::from_secs(6)));
+        tracker.record_ok();
+
+        // 3 consecutive errors MUST fire
+        assert!(!tracker.record_error(t0 + Duration::from_secs(20)));
+        assert!(!tracker.record_error(t0 + Duration::from_secs(21)));
+        assert!(tracker.record_error(t0 + Duration::from_secs(22)));
+
+        // Or >=4 non-consecutive errors within 10s MUST fire
+        let mut tracker2 = CorruptDecodeTracker::new(t0);
+        for s in [5u64, 7, 9] {
+            assert!(!tracker2.record_error(t0 + Duration::from_secs(s)));
+            tracker2.record_ok();
+        }
+        assert!(tracker2.record_error(t0 + Duration::from_secs(11)));
     }
 }
