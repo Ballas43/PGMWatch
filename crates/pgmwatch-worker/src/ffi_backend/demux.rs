@@ -476,6 +476,7 @@ pub(super) fn run_demux_loop(
                 if send_rc < 0
                     && send_rc != ff::AVERROR(ff::EAGAIN)
                     && let Ok(mut tel) = shared.telemetry.lock()
+                    && tel.corrupt_tracker.record_error(Instant::now())
                 {
                     tel.corrupt_pending = true;
                 }
@@ -484,9 +485,11 @@ pub(super) fn run_demux_loop(
                     if r == ff::AVERROR(ff::EAGAIN) || r == ff::AVERROR_EOF || r < 0 {
                         break;
                     }
-                    if (((*aframe_guard.0).flags & ff::AV_FRAME_FLAG_CORRUPT) != 0
-                        || (*aframe_guard.0).decode_error_flags != 0)
+                    let aframe_corrupt = ((*aframe_guard.0).flags & ff::AV_FRAME_FLAG_CORRUPT) != 0
+                        || (*aframe_guard.0).decode_error_flags != 0;
+                    if aframe_corrupt
                         && let Ok(mut tel) = shared.telemetry.lock()
+                        && tel.corrupt_tracker.record_error(Instant::now())
                     {
                         tel.corrupt_pending = true;
                     }
@@ -589,7 +592,9 @@ pub(super) fn run_demux_loop(
                 let t0 = Instant::now();
                 let send_rc = ff::avcodec_send_packet(vctx_guard.0, pkt_guard.0);
                 if send_rc < 0 && send_rc != ff::AVERROR(ff::EAGAIN) {
-                    if let Ok(mut tel) = shared.telemetry.lock() {
+                    if let Ok(mut tel) = shared.telemetry.lock()
+                        && tel.corrupt_tracker.record_error(Instant::now())
+                    {
                         tel.corrupt_pending = true;
                     }
                     if hw_active && frames_decoded_hw == 0 {
@@ -660,7 +665,11 @@ pub(super) fn run_demux_loop(
                             tel.av_sync_ms = tel.av_sync_tracker.push_video(vp_ms, Instant::now());
                         }
                         if frame_corrupt {
-                            tel.corrupt_pending = true;
+                            if tel.corrupt_tracker.record_error(Instant::now()) {
+                                tel.corrupt_pending = true;
+                            }
+                        } else {
+                            tel.corrupt_tracker.record_ok();
                         }
                         tel.avg_qp = 0.0;
                     }

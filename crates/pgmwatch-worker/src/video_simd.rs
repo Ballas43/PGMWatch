@@ -125,8 +125,9 @@ impl VideoSimdAnalyzer {
         // - VideoBlink requires abrupt cut from bright video AND >=2 blinks within 15s.
         const HARD_CUT_BLACK_MS: u64 = 2_500;
         const SMOOTH_FADE_BLACK_MS: u64 = 5_000;
+        let is_black = mean <= 19.5 && variance <= 4.5;
 
-        if mean <= 19.5 && variance <= 4.5 {
+        if is_black {
             if self.black_ms == 0 {
                 self.pre_black_luma = self.recent_luma_mean;
                 self.black_entry_was_fade = self.has_seen_non_black
@@ -179,24 +180,27 @@ impl VideoSimdAnalyzer {
             };
         }
 
-        // Frozen feed: require BOTH low global MAD (<0.25) AND <0.4% changed pixels (>=3 luma steps)
-        // so streams with large static UI + active facecam/HUD (e.g. narrative RPGs) never false-alarm.
-        if frame_mad < 0.25 && changed_pct < 0.4 {
+        // Frozen feed: require non-black frame (black is owned exclusively by VideoBlack so slow
+        // dip-to-black transitions never double-fault as frozen), BOTH low global MAD (<0.25) AND
+        // <0.4% changed pixels (>=3 luma steps), held for 5.0s (broadcast QC standard).
+        if !is_black && frame_mad < 0.25 && changed_pct < 0.4 {
             self.frozen_ms += frame_interval_ms;
-            if self.frozen_ms >= 3000 {
+            if self.frozen_ms >= 5_000 {
                 faults.push(FaultKind::VideoFrozen);
             }
         } else {
             self.frozen_ms = 0;
         }
 
-        // Macroblocking: gate the bitrate-per-pixel QP proxy and blockiness score with active motion
-        // so static/low-motion VBR scenes (waiting screens, draft/ban UI, caster desk) never false-alarm.
+        // Macroblocking: require active motion AND low bitrate-per-pixel (avg_qp) so neither
+        // static VBR scenes (waiting screens, draft UI) nor crisp high-bitrate HUD grid lines
+        // can false-alarm.
         let low_bpp_under_motion = avg_qp > 44.0 && frame_mad >= 2.0 && changed_pct >= 2.5;
-        let severe_blockiness_under_motion = blockiness_score > 3.8 && frame_mad >= 1.5;
+        let severe_blockiness_under_motion =
+            avg_qp > 38.0 && blockiness_score > 3.8 && frame_mad >= 1.5;
         if low_bpp_under_motion || severe_blockiness_under_motion {
             self.macroblock_ms += frame_interval_ms;
-            if self.macroblock_ms >= 5000 {
+            if self.macroblock_ms >= 5_000 {
                 faults.push(FaultKind::VideoMacroblocking);
             }
         } else {
@@ -236,6 +240,21 @@ fn compute_block_gradient_ratio(y: &[u8], w: usize, h: usize) -> f32 {
             }
         }
     }
+    for row in 1..h {
+        let cur_base = row * w;
+        let prev_base = (row - 1) * w;
+        let is_v_bound = row % 8 == 0;
+        for col in 0..w {
+            let diff = y[cur_base + col].abs_diff(y[prev_base + col]) as u64;
+            if is_v_bound {
+                boundary += diff;
+                boundary_n += 1;
+            } else {
+                interior += diff;
+                interior_n += 1;
+            }
+        }
+    }
 
     let b_avg = boundary as f32 / boundary_n.max(1) as f32;
     let i_avg = (interior as f32 / interior_n.max(1) as f32).max(0.5);
@@ -255,21 +274,38 @@ mod tests {
 
     #[test]
     fn test_black_and_frozen_detection() {
+        // Black frames must trigger VideoBlack (at 2.5s) and NOT double-fault as VideoFrozen.
         let mut simd = VideoSimdAnalyzer::new(false);
         let black = vec![16u8; 160 * 90];
         let mut saw_black = false;
-        let mut saw_frozen = false;
-        for _ in 0..8 {
+        let mut saw_frozen_on_black = false;
+        for _ in 0..12 {
             let res = simd.analyze_y_plane(&black, 500, 20.0);
             if res.faults.contains(&FaultKind::VideoBlack) {
                 saw_black = true;
             }
             if res.faults.contains(&FaultKind::VideoFrozen) {
-                saw_frozen = true;
+                saw_frozen_on_black = true;
             }
         }
         assert!(saw_black);
-        assert!(saw_frozen);
+        assert!(
+            !saw_frozen_on_black,
+            "Black frames must not double-fault as VideoFrozen"
+        );
+
+        // Non-black frozen image must trigger VideoFrozen at 5.0s (not before).
+        let mut simd2 = VideoSimdAnalyzer::new(false);
+        let static_frame = vec![120u8; 160 * 90];
+        let mut frozen_at_ms = None;
+        for tick in 1..=12 {
+            let res = simd2.analyze_y_plane(&static_frame, 500, 20.0);
+            if res.faults.contains(&FaultKind::VideoFrozen) && frozen_at_ms.is_none() {
+                frozen_at_ms = Some(tick * 500);
+            }
+        }
+        // First frame initializes prev_y (MAD=16), then 10 identical 500ms ticks = 5000ms on tick 11.
+        assert_eq!(frozen_at_ms, Some(5500));
     }
 
     #[test]
@@ -356,12 +392,16 @@ mod tests {
             let res = simd.analyze_y_plane(&frame_luma(l), 250, 20.0);
             assert!(!res.faults.contains(&FaultKind::VideoBlack));
         }
-        // Hold black for 3.5s (14 * 250ms) -> still inside 5s smooth-fade grace
+        // Hold black for 3.5s (14 * 250ms) -> still inside 5s smooth-fade grace, and must not fire VideoFrozen
         for _ in 0..14 {
             let res = simd.analyze_y_plane(&frame_luma(16), 250, 20.0);
             assert!(
                 !res.faults.contains(&FaultKind::VideoBlack),
                 "Slow dip-to-black holding 3.5s must not trigger VideoBlack"
+            );
+            assert!(
+                !res.faults.contains(&FaultKind::VideoFrozen),
+                "Slow dip-to-black holding 3.5s must not trigger VideoFrozen"
             );
         }
         // Smooth fade back in

@@ -2,7 +2,8 @@ use crate::backend::{DecodedFrameBatch, MediaOpenOptions};
 use crate::dsp::{CANONICAL_CHANNELS, CANONICAL_SAMPLE_RATE};
 use crate::ring_buffer::{CompressedPacket, StreamCodecConfig};
 use crate::telemetry::{
-    estimate_qp_from_bpp, AvSyncTracker, BitrateEstimator, PtsDiscontinuityTracker,
+    estimate_qp_from_bpp, AvSyncTracker, BitrateEstimator, CorruptDecodeTracker,
+    PtsDiscontinuityTracker,
 };
 use ffmpeg_sys_next as ff;
 use std::collections::hash_map::DefaultHasher;
@@ -32,6 +33,7 @@ struct FfiTelemetryState {
     audio_pts_tracker: PtsDiscontinuityTracker,
     video_pts_tracker: PtsDiscontinuityTracker,
     pts_drift_pending: bool,
+    corrupt_tracker: CorruptDecodeTracker,
     corrupt_pending: bool,
     av_sync_ms: f32,
     av_sync_tracker: AvSyncTracker,
@@ -51,6 +53,7 @@ impl FfiTelemetryState {
             audio_pts_tracker: PtsDiscontinuityTracker::default(),
             video_pts_tracker: PtsDiscontinuityTracker::default(),
             pts_drift_pending: false,
+            corrupt_tracker: CorruptDecodeTracker::default(),
             corrupt_pending: false,
             av_sync_ms: 0.0,
             av_sync_tracker: AvSyncTracker::new(split_av_pair),
