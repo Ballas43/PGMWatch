@@ -12,6 +12,10 @@ pub struct VideoSimdAnalyzer {
     black_ms: u64,
     recent_luma_mean: f32,
     pre_black_luma: f32,
+    last_non_black_luma: f32,
+    fade_down_steps: u8,
+    has_seen_non_black: bool,
+    black_entry_was_fade: bool,
     recent_blinks_ms: VecDeque<u64>,
     macroblock_ms: u64,
 }
@@ -38,6 +42,10 @@ impl VideoSimdAnalyzer {
             black_ms: 0,
             recent_luma_mean: 0.0,
             pre_black_luma: 0.0,
+            last_non_black_luma: 0.0,
+            fade_down_steps: 0,
+            has_seen_non_black: false,
+            black_entry_was_fade: false,
             recent_blinks_ms: VecDeque::with_capacity(8),
             macroblock_ms: 0,
         }
@@ -50,6 +58,10 @@ impl VideoSimdAnalyzer {
         self.black_ms = 0;
         self.recent_luma_mean = 0.0;
         self.pre_black_luma = 0.0;
+        self.last_non_black_luma = 0.0;
+        self.fade_down_steps = 0;
+        self.has_seen_non_black = false;
+        self.black_entry_was_fade = false;
         self.recent_blinks_ms.clear();
         self.macroblock_ms = 0;
     }
@@ -106,20 +118,36 @@ impl VideoSimdAnalyzer {
         self.elapsed_ms = self.elapsed_ms.saturating_add(frame_interval_ms);
         let mut faults = Vec::new();
 
-        // Black (>=500ms) & hard-edge persistent Video Blink:
-        // Require abrupt cut from bright video (pre_black_luma > 40 and return mean > 40,
-        // rejecting smooth fade-to-black scene transitions) AND >=2 blinks within 15s
-        // (real SDI/HDMI signal flicker rather than a single stinger dip-to-black).
+        // Fade-slope adaptive VideoBlack & hard-edge persistent VideoBlink:
+        // - Hard cut to black (step drop from bright video, or feed starting dead): alert at 2.5s.
+        // - Smooth fade / slow dip to black (ramping down into black): extend grace to 5.0s so
+        //   editorial 1-3s dip-to-black transitions never false-alarm, while stuck blackouts still alert.
+        // - VideoBlink requires abrupt cut from bright video AND >=2 blinks within 15s.
+        const HARD_CUT_BLACK_MS: u64 = 2_500;
+        const SMOOTH_FADE_BLACK_MS: u64 = 5_000;
+
         if mean <= 19.5 && variance <= 4.5 {
             if self.black_ms == 0 {
                 self.pre_black_luma = self.recent_luma_mean;
+                self.black_entry_was_fade = self.has_seen_non_black
+                    && (self.last_non_black_luma <= 38.0
+                        || (self.fade_down_steps >= 2 && self.last_non_black_luma <= 55.0));
             }
             self.black_ms += frame_interval_ms;
-            if self.black_ms >= 500 {
+            let threshold_ms = if self.black_entry_was_fade {
+                SMOOTH_FADE_BLACK_MS
+            } else {
+                HARD_CUT_BLACK_MS
+            };
+            if self.black_ms >= threshold_ms {
                 faults.push(FaultKind::VideoBlack);
             }
         } else {
-            if (80..500).contains(&self.black_ms) && self.pre_black_luma > 40.0 && mean > 40.0 {
+            if !self.black_entry_was_fade
+                && (80..500).contains(&self.black_ms)
+                && self.pre_black_luma > 40.0
+                && mean > 40.0
+            {
                 let now_ms = self.elapsed_ms;
                 while let Some(&ts) = self.recent_blinks_ms.front() {
                     if now_ms.saturating_sub(ts) > 15_000 {
@@ -134,6 +162,16 @@ impl VideoSimdAnalyzer {
                 }
             }
             self.black_ms = 0;
+            self.black_entry_was_fade = false;
+            if self.has_seen_non_black {
+                if mean < self.last_non_black_luma - 3.0 {
+                    self.fade_down_steps = self.fade_down_steps.saturating_add(1).min(10);
+                } else if mean > self.last_non_black_luma + 2.0 {
+                    self.fade_down_steps = 0;
+                }
+            }
+            self.last_non_black_luma = mean;
+            self.has_seen_non_black = true;
             self.recent_luma_mean = if self.recent_luma_mean < 1.0 {
                 mean
             } else {
@@ -300,6 +338,82 @@ mod tests {
         assert!(
             res2.faults.contains(&FaultKind::VideoBlink),
             "Repeated hard-cut black blinks within 15s must trigger VideoBlink"
+        );
+    }
+
+    #[test]
+    fn test_slow_dip_to_black_transition_does_not_trigger_video_black() {
+        let mut simd = VideoSimdAnalyzer::new(false);
+        let frame_luma = |l: u8| vec![l; 160 * 90];
+
+        // Steady bright program
+        for _ in 0..4 {
+            let res = simd.analyze_y_plane(&frame_luma(120), 250, 20.0);
+            assert!(!res.faults.contains(&FaultKind::VideoBlack));
+        }
+        // Smooth fade-out over 1s
+        for l in [88u8, 56, 30] {
+            let res = simd.analyze_y_plane(&frame_luma(l), 250, 20.0);
+            assert!(!res.faults.contains(&FaultKind::VideoBlack));
+        }
+        // Hold black for 3.5s (14 * 250ms) -> still inside 5s smooth-fade grace
+        for _ in 0..14 {
+            let res = simd.analyze_y_plane(&frame_luma(16), 250, 20.0);
+            assert!(
+                !res.faults.contains(&FaultKind::VideoBlack),
+                "Slow dip-to-black holding 3.5s must not trigger VideoBlack"
+            );
+        }
+        // Smooth fade back in
+        for l in [32u8, 64, 100, 120] {
+            let res = simd.analyze_y_plane(&frame_luma(l), 250, 20.0);
+            assert!(!res.faults.contains(&FaultKind::VideoBlack));
+            assert!(!res.faults.contains(&FaultKind::VideoBlink));
+        }
+    }
+
+    #[test]
+    fn test_stuck_fade_to_black_triggers_at_5s() {
+        let mut simd = VideoSimdAnalyzer::new(false);
+        let frame_luma = |l: u8| vec![l; 160 * 90];
+
+        for l in [120u8, 120, 80, 45, 28] {
+            let _ = simd.analyze_y_plane(&frame_luma(l), 250, 20.0);
+        }
+        let mut triggered_at_ms = None;
+        for tick in 1..=22 {
+            let res = simd.analyze_y_plane(&frame_luma(16), 250, 20.0);
+            if res.faults.contains(&FaultKind::VideoBlack) && triggered_at_ms.is_none() {
+                triggered_at_ms = Some(tick * 250);
+            }
+        }
+        assert_eq!(
+            triggered_at_ms,
+            Some(5000),
+            "Stuck smooth fade-to-black must trigger VideoBlack at 5000ms"
+        );
+    }
+
+    #[test]
+    fn test_hard_cut_to_black_triggers_at_2500ms() {
+        let mut simd = VideoSimdAnalyzer::new(false);
+        let bright = vec![120u8; 160 * 90];
+        let black = vec![16u8; 160 * 90];
+
+        for _ in 0..4 {
+            let _ = simd.analyze_y_plane(&bright, 250, 20.0);
+        }
+        let mut triggered_at_ms = None;
+        for tick in 1..=12 {
+            let res = simd.analyze_y_plane(&black, 250, 20.0);
+            if res.faults.contains(&FaultKind::VideoBlack) && triggered_at_ms.is_none() {
+                triggered_at_ms = Some(tick * 250);
+            }
+        }
+        assert_eq!(
+            triggered_at_ms,
+            Some(2500),
+            "Abrupt hard cut to black must trigger VideoBlack at 2500ms"
         );
     }
 }
